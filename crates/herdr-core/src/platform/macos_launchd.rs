@@ -33,19 +33,18 @@ impl Domain {
         }
     }
 
-    fn for_command(cmd: &Command) -> Self {
+    fn for_command(cmd: &Command) -> Result<Self, crate::rpc::RpcError> {
         if let Some((_, Some(value))) = cmd.get_envs().filter(|(key, _)| *key == OsStr::new(DOMAIN)).last() {
-            return Self::parse(Some(value));
+            return Ok(Self::parse(Some(value)));
         }
         if let Some(value) = std::env::var_os(DOMAIN) {
-            return Self::parse(Some(&value));
+            return Ok(Self::parse(Some(&value)));
         }
-        crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
-            .and_then(|config| config.launchd_domain())
-            .map_or(Self::Gui, |domain| match domain {
-                crate::config::LaunchdDomain::Gui => Self::Gui,
-                crate::config::LaunchdDomain::User => Self::User,
-            })
+        let config = crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))?;
+        Ok(match config.launchd_domain()? {
+            crate::config::LaunchdDomain::Gui => Self::Gui,
+            crate::config::LaunchdDomain::User => Self::User,
+        })
     }
 
     fn target(self, uid: u32) -> String {
@@ -81,7 +80,7 @@ impl Inherited {
                 }
             }
         }
-        for key in [DETACH, DIRECT, DOMAIN, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
+        for key in [DETACH, DIRECT, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
             env.remove(OsStr::new(key));
             unset.push(key.as_bytes().to_vec());
         }
@@ -252,7 +251,13 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let inherited = Inherited::capture(cmd, clean)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
-    let domain = Domain::for_command(cmd).target(unsafe { libc::getuid() });
+    let (domain, domain_warning) = match Domain::for_command(cmd) {
+        Ok(kind) => (kind.target(unsafe { libc::getuid() }), None),
+        Err(error) => {
+            let warning = format!("hc: {}; using gui launchd domain", error.message);
+            (Domain::Gui.target(unsafe { libc::getuid() }), Some(warning))
+        }
+    };
     remove_stale(&domain, now);
     remove_stale_dirs(Path::new("/tmp"), now);
     let dir =
@@ -271,7 +276,11 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
     };
     // Create the log ourselves: same ownership, mask and append behavior as
     // direct startup, even before launchd has run the job for the first time.
-    std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    let mut log_file = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    if let Some(warning) = domain_warning {
+        eprintln!("{warning}");
+        let _ = writeln!(log_file, "{warning}");
+    }
     let contents = plist(cmd, log, label, &socket, mask)?;
     let file = job.dir.join("job.plist");
     std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?.write_all(contents.as_bytes())?;
@@ -595,15 +604,14 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let mut cmd = Command::new("hc");
         cmd.env(DOMAIN, "user");
-        assert_eq!(Domain::for_command(&cmd).target(uid), format!("user/{uid}"));
+        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("user/{uid}"));
         cmd.env(DOMAIN, "gui");
-        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
+        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("gui/{uid}"));
         cmd.env(DOMAIN, "nonsense");
-        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
-        cmd.env_remove(DOMAIN);
-        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
+        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("gui/{uid}"));
         assert_eq!(Domain::parse(Some(OsStr::new("user"))), Domain::User);
         assert_eq!(Domain::parse(Some(OsStr::new("gui"))), Domain::Gui);
+        assert_eq!(Domain::parse(None), Domain::Gui);
     }
 
     #[test]
@@ -681,9 +689,8 @@ mod tests {
         assert!(received.limits.len() > libc::RLIMIT_NOFILE as usize);
         let env: BTreeMap<_, _> = received.env.into_iter().collect();
         assert_eq!(env.get(b"LESS_TERMCAP_md".as_slice()), Some(&b"\x1b[1m\r\xff".to_vec()));
-        for name in
-            [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes(), DOMAIN.as_bytes(), b"XPC_FLAGS".as_slice()]
-        {
+        assert_eq!(env.get(DOMAIN.as_bytes()), Some(&b"user".to_vec()));
+        for name in [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes(), b"XPC_FLAGS".as_slice()] {
             assert!(!env.contains_key(name));
         }
         assert_eq!(env.get(b"XPC_SERVICE_NAME".as_slice()), Some(&b"0".to_vec()));
@@ -700,7 +707,6 @@ mod tests {
             ("HC_SOCKET", "/wrong.sock"),
             ("SSH_CONNECTION", "old login"),
             ("REMOVE_ME", "old value"),
-            (DOMAIN, "user"),
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()))
@@ -715,7 +721,7 @@ mod tests {
         }
         assert_eq!(manager.get(OsStr::new("MANAGER_ONLY")).unwrap(), "desktop");
         assert_eq!(manager.get(OsStr::new("EDITOR")).unwrap(), "login-editor");
-        for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME", DOMAIN] {
+        for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME"] {
             assert!(!manager.contains_key(OsStr::new(key)), "{key}");
         }
     }
