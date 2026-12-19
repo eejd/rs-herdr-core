@@ -43,6 +43,11 @@ once. A plain SIGTERM keeps terminals and screens, but does not save settings.
 The new launcher still chooses the session's location and, on macOS, whether it
 starts from SSH or launchd.
 
+On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml` starts
+new cores in the background `user/<uid>` launchd domain, which survives GUI
+logout/login; the default is `gui`. `HC_LAUNCHD_DOMAIN` overrides it. SSH starts
+still stay direct.
+
 See [security](docs/security.md) for the trust and signing details.
 
 ## Run it and come back

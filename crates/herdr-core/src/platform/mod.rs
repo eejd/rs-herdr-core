@@ -182,7 +182,31 @@ pub(crate) fn core_environment(cmd: &mut std::process::Command, state: &std::pat
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    launchd_domain(cmd);
     implicit
+}
+
+/// Sets `HC_LAUNCHD_DOMAIN` on a spawned macOS core from config.toml when the
+/// launcher did not provide it. The launcher's environment wins.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(crate) fn launchd_domain(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((_, Some(_))) =
+            cmd.get_envs().filter(|(key, _)| *key == std::ffi::OsStr::new(macos_launchd::DOMAIN)).last()
+        {
+            return;
+        }
+        if let Some(value) = std::env::var_os(macos_launchd::DOMAIN) {
+            cmd.env(macos_launchd::DOMAIN, value);
+            return;
+        }
+        let config = crate::paths::config_path(crate::platform::data_dirs().1);
+        if let Ok(domain) = crate::config::load(&config).and_then(|config| config.launchd_domain()) {
+            cmd.env(macos_launchd::DOMAIN, domain.as_str());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -526,6 +550,8 @@ pub async fn program_env() -> std::collections::BTreeMap<String, String> {
     }
     #[cfg(target_os = "macos")]
     env.remove("XPC_FLAGS");
+    #[cfg(target_os = "macos")]
+    env.remove(macos_launchd::DOMAIN);
     env.retain(|k, _| !SSH_LOGIN.contains(&k.as_str()));
     drop_unreachable_displays(&mut env);
     env

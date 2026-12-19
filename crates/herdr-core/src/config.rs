@@ -35,6 +35,26 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+    /// macOS launchd bootstrap domain for the core's one-shot job:
+    /// "gui" (default; current behavior) or "user" (background user domain,
+    /// survives GUI logout/login). Ignored when SSH starts the core direct.
+    pub launchd_domain: Option<String>,
+}
+
+/// The macOS launchd domain that bootstraps the core's one-shot job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchdDomain {
+    Gui,
+    User,
+}
+
+impl LaunchdDomain {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gui => "gui",
+            Self::User => "user",
+        }
+    }
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -72,6 +92,14 @@ impl Config {
 
     pub fn history_bytes(&self) -> usize {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+    }
+
+    pub fn launchd_domain(&self) -> Result<LaunchdDomain, RpcError> {
+        match self.launchd_domain.as_deref().map(str::trim) {
+            None | Some("gui") => Ok(LaunchdDomain::Gui),
+            Some("user") => Ok(LaunchdDomain::User),
+            Some(other) => Err(invalid(format!("launchd_domain {other:?}: use \"gui\" or \"user\""))),
+        }
     }
 }
 
@@ -149,5 +177,20 @@ mod tests {
         for bad in ["alt+x", "ctrl+", "ctrl+ab", "ctrl+1", "x"] {
             assert_eq!(key(bad).unwrap_err().kind, "config", "{bad}");
         }
+    }
+
+    #[test]
+    fn launchd_domain_defaults_to_gui_and_rejects_unknown_values() {
+        for (text, expected) in [
+            ("", LaunchdDomain::Gui),
+            ("launchd_domain = \"gui\"", LaunchdDomain::Gui),
+            ("launchd_domain = \"user\"", LaunchdDomain::User),
+            ("launchd_domain = \" user \"", LaunchdDomain::User),
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert_eq!(config.launchd_domain().unwrap(), expected, "{text:?}");
+        }
+        let config: Config = toml::from_str("launchd_domain = \"nonsense\"").unwrap();
+        assert_eq!(config.launchd_domain().unwrap_err().kind, "config");
     }
 }

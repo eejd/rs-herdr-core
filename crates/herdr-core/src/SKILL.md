@@ -109,6 +109,9 @@ hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
   `hc ls` shows everyone's work, not just yours.
 - Never stop or restart the user's core (`hc server ...`) unless asked; it
   affects every terminal.
+- On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml`
+  starts new cores in the background `user/<uid>` domain, which survives GUI
+  logout/login; the default is `gui`.
 - Tests that need their own core use their own `HC_SESSION` and scratch
   XDG folders.
 - Errors come as `{error: {kind, message, hint}}`; the hint says what to do.

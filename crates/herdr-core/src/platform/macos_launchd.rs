@@ -13,9 +13,48 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DETACH: &str = "HC_LAUNCHD_DETACH";
 const SENTINEL: &str = "--hc-launchd";
 const DIRECT: &str = "HC_LAUNCHD_DIRECT";
+pub(crate) const DOMAIN: &str = "HC_LAUNCHD_DOMAIN";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const PREFIX: &str = "dev.herdr.core.";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Which launchd bootstrap domain hosts the one-shot job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Domain {
+    Gui,
+    User,
+}
+
+impl Domain {
+    fn parse(value: Option<&OsStr>) -> Self {
+        match value.and_then(OsStr::to_str) {
+            Some("user") => Self::User,
+            _ => Self::Gui,
+        }
+    }
+
+    fn for_command(cmd: &Command) -> Self {
+        if let Some((_, Some(value))) = cmd.get_envs().filter(|(key, _)| *key == OsStr::new(DOMAIN)).last() {
+            return Self::parse(Some(value));
+        }
+        if let Some(value) = std::env::var_os(DOMAIN) {
+            return Self::parse(Some(&value));
+        }
+        crate::config::load(&crate::paths::config_path(crate::platform::data_dirs().1))
+            .and_then(|config| config.launchd_domain())
+            .map_or(Self::Gui, |domain| match domain {
+                crate::config::LaunchdDomain::Gui => Self::Gui,
+                crate::config::LaunchdDomain::User => Self::User,
+            })
+    }
+
+    fn target(self, uid: u32) -> String {
+        match self {
+            Self::Gui => format!("gui/{uid}"),
+            Self::User => format!("user/{uid}"),
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Inherited {
@@ -42,7 +81,7 @@ impl Inherited {
                 }
             }
         }
-        for key in [DETACH, DIRECT, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
+        for key in [DETACH, DIRECT, DOMAIN, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
             env.remove(OsStr::new(key));
             unset.push(key.as_bytes().to_vec());
         }
@@ -213,7 +252,7 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let inherited = Inherited::capture(cmd, clean)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
-    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let domain = Domain::for_command(cmd).target(unsafe { libc::getuid() });
     remove_stale(&domain, now);
     remove_stale_dirs(Path::new("/tmp"), now);
     let dir =
@@ -552,44 +591,64 @@ mod tests {
     }
 
     #[test]
+    fn launchd_domain_targets_gui_or_user_from_the_command_environment() {
+        let uid = unsafe { libc::getuid() };
+        let mut cmd = Command::new("hc");
+        cmd.env(DOMAIN, "user");
+        assert_eq!(Domain::for_command(&cmd).target(uid), format!("user/{uid}"));
+        cmd.env(DOMAIN, "gui");
+        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
+        cmd.env(DOMAIN, "nonsense");
+        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
+        cmd.env_remove(DOMAIN);
+        assert_eq!(Domain::for_command(&cmd).target(uid), format!("gui/{uid}"));
+        assert_eq!(Domain::parse(Some(OsStr::new("user"))), Domain::User);
+        assert_eq!(Domain::parse(Some(OsStr::new("gui"))), Domain::Gui);
+    }
+
+    #[test]
     fn one_shot_job_waits_for_demand_and_starts_once() {
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        if launchctl(&[OsStr::new("print"), OsStr::new(&domain)]).is_err() {
-            return;
-        }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let label = format!("{PREFIX}{}.{}", std::process::id(), now.as_nanos());
-        let dir = crate::test_tmp().join(format!("hc-demand-{}", super::super::random_hex()));
-        super::super::private_dir(&dir).unwrap();
-        let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false };
-        let contents =
-            plist(&Command::new("/usr/bin/true"), &job.dir.join("core.log"), &label, &job.dir.join("ready"), 0o077)
-                .unwrap();
-        let file = job.dir.join("job.plist");
-        std::fs::write(&file, contents).unwrap();
-        if let Err(error) = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]) {
-            eprintln!("skipping: bootstrap denied: {error}");
-            return;
-        }
-        job.loaded = true;
-        std::thread::sleep(Duration::from_millis(100));
-        let state = job.request("print", Instant::now() + Duration::from_secs(1)).unwrap();
-        assert!(job_state(&state).contains("runs = 0"), "job must wait for demand: {state}");
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        job.request("kickstart", deadline).unwrap();
-        loop {
-            let state = job.request("print", deadline).unwrap();
-            if job_state(&state).contains("runs = 1") && !job_state(&state).contains("pid =") {
-                break;
+        let uid = unsafe { libc::getuid() };
+        for kind in [Domain::Gui, Domain::User] {
+            let domain = kind.target(uid);
+            if launchctl(&[OsStr::new("print"), OsStr::new(&domain)]).is_err() {
+                eprintln!("skipping: launchd domain {domain} unavailable");
+                continue;
             }
-            assert!(Instant::now() < deadline, "one demand must run the job once: {state}");
-            std::thread::sleep(Duration::from_millis(10));
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let label = format!("{PREFIX}{}.{}", std::process::id(), now.as_nanos());
+            let dir = crate::test_tmp().join(format!("hc-demand-{}", super::super::random_hex()));
+            super::super::private_dir(&dir).unwrap();
+            let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false };
+            let contents =
+                plist(&Command::new("/usr/bin/true"), &job.dir.join("core.log"), &label, &job.dir.join("ready"), 0o077)
+                    .unwrap();
+            let file = job.dir.join("job.plist");
+            std::fs::write(&file, contents).unwrap();
+            if let Err(error) = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]) {
+                eprintln!("skipping: launchd domain {domain} bootstrap denied: {error}");
+                continue;
+            }
+            job.loaded = true;
+            std::thread::sleep(Duration::from_millis(100));
+            let state = job.request("print", Instant::now() + Duration::from_secs(1)).unwrap();
+            assert!(job_state(&state).contains("runs = 0"), "{domain}: job must wait for demand: {state}");
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            job.request("kickstart", deadline).unwrap();
+            loop {
+                let state = job.request("print", deadline).unwrap();
+                if job_state(&state).contains("runs = 1") && !job_state(&state).contains("pid =") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{domain}: one demand must run the job once: {state}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let state = job.request("print", deadline).unwrap();
+            assert!(job_state(&state).contains("runs = 1"), "{domain}: finished job must not relaunch: {state}");
+            job.remove().unwrap();
+            assert!(job.request("print", deadline).is_err(), "{domain}: one-shot job was removed");
         }
-        std::thread::sleep(Duration::from_millis(100));
-        let state = job.request("print", deadline).unwrap();
-        assert!(job_state(&state).contains("runs = 1"), "finished job must not relaunch: {state}");
-        job.remove().unwrap();
-        assert!(job.request("print", deadline).is_err(), "one-shot job was removed");
     }
 
     #[test]
@@ -614,6 +673,7 @@ mod tests {
             .env_remove("HOME")
             .env(DETACH, "old")
             .env(DIRECT, "1")
+            .env(DOMAIN, "user")
             .env("XPC_FLAGS", "0x2");
         let captured = Inherited::capture(&cmd, false).unwrap();
         let received: Inherited = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
@@ -621,7 +681,9 @@ mod tests {
         assert!(received.limits.len() > libc::RLIMIT_NOFILE as usize);
         let env: BTreeMap<_, _> = received.env.into_iter().collect();
         assert_eq!(env.get(b"LESS_TERMCAP_md".as_slice()), Some(&b"\x1b[1m\r\xff".to_vec()));
-        for name in [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes(), b"XPC_FLAGS".as_slice()] {
+        for name in
+            [b"HOME".as_slice(), DETACH.as_bytes(), DIRECT.as_bytes(), DOMAIN.as_bytes(), b"XPC_FLAGS".as_slice()]
+        {
             assert!(!env.contains_key(name));
         }
         assert_eq!(env.get(b"XPC_SERVICE_NAME".as_slice()), Some(&b"0".to_vec()));
@@ -638,6 +700,7 @@ mod tests {
             ("HC_SOCKET", "/wrong.sock"),
             ("SSH_CONNECTION", "old login"),
             ("REMOVE_ME", "old value"),
+            (DOMAIN, "user"),
         ]
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()))
@@ -652,7 +715,7 @@ mod tests {
         }
         assert_eq!(manager.get(OsStr::new("MANAGER_ONLY")).unwrap(), "desktop");
         assert_eq!(manager.get(OsStr::new("EDITOR")).unwrap(), "login-editor");
-        for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME"] {
+        for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME", DOMAIN] {
             assert!(!manager.contains_key(OsStr::new(key)), "{key}");
         }
     }

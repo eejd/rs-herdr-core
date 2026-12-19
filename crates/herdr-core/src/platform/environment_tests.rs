@@ -134,3 +134,12 @@ async fn xpc_flags_belong_to_neither_a_replacement_core_nor_its_programs() {
     assert_eq!(env.get(OsStr::new("XPC_SERVICE_NAME")).unwrap(), "0");
     assert!(!super::program_env().await.contains_key("XPC_FLAGS"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fresh_restart_keeps_the_launchers_launchd_domain() {
+    use std::ffi::OsStr;
+    let saved = [("PATH", "/bin"), ("HC_LAUNCHD_DOMAIN", "user")].map(|(k, v)| (k.into(), v.into()));
+    let env = super::restored_environment(saved, [], true);
+    assert_eq!(env.get(OsStr::new("HC_LAUNCHD_DOMAIN")), Some(&std::ffi::OsString::from("user")));
+}
