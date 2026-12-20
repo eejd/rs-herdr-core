@@ -61,12 +61,13 @@ See [machines](machines.md).
 | Item | Default |
 | --- | --- |
 | Unix state | `~/.local/state/herdr-core/<session>/` |
-| Unix config | `~/.config/herdr-core/config.toml` |
+| Unix config | `~/.config/herdr-core/config.toml` (MacPorts fallback: `/opt/local/etc/herdr/config.toml`) |
 | Windows state | `%LOCALAPPDATA%\herdr-core\<session>\` |
 | Windows config | `%APPDATA%\herdr-core\config.toml` |
 | Templates | A templates directory beside the config file |
 
 `XDG_STATE_HOME` and `XDG_CONFIG_HOME` override the state and config homes on both platforms.
+On a MacPorts install, a headless core reads `/opt/local/etc/herdr/config.toml` when no user config exists; the user config always wins.
 On Unix, sockets live under `$XDG_RUNTIME_DIR/herdr-core/` when set.
 Otherwise core uses `/run/user/<uid>/herdr-core/` if that runtime directory exists, then falls back to the session's state directory.
 The client socket is named `<session>.sock`; holder sockets sit beside it.

@@ -17,8 +17,24 @@ fn xdg(var: &str, fallback: PathBuf) -> PathBuf {
     std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
 }
 
+/// The system config MacPorts installs for a headless core: `${prefix}/etc/<port>/`
+/// (ADR-0002), under the project name `herdr` rather than the binary name
+/// `herdr-core`. A user config wins when it exists.
+pub(crate) const MACPORTS_CONFIG: &str = "/opt/local/etc/herdr/config.toml";
+
 pub(crate) fn config_path(config_home: PathBuf) -> PathBuf {
-    xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml")
+    config_path_with(xdg("XDG_CONFIG_HOME", config_home), Path::new(MACPORTS_CONFIG))
+}
+
+fn config_path_with(config_home: PathBuf, macports: &Path) -> PathBuf {
+    let xdg_config = config_home.join("herdr-core").join("config.toml");
+    if xdg_config.is_file() {
+        return xdg_config;
+    }
+    if macports.is_file() {
+        return macports.to_path_buf();
+    }
+    xdg_config
 }
 
 impl Paths {
@@ -136,6 +152,31 @@ mod tests {
         super::write_atomic(&dir.join("ok.json"), b"[1,2]").unwrap();
         assert_eq!(super::read_state::<Vec<u32>>(&dir.join("ok.json")).unwrap(), [1, 2]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_user_config_wins_over_macports_and_a_missing_one_keeps_the_xdg_path() {
+        assert_eq!(super::MACPORTS_CONFIG, "/opt/local/etc/herdr/config.toml");
+        let root = std::env::temp_dir().join(format!("hc-config-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config_home = root.join("xdg");
+        let macports = root.join("macports/config.toml");
+        let xdg_config = config_home.join("herdr-core").join("config.toml");
+
+        // Neither exists: the XDG path is returned and a missing file means defaults.
+        assert_eq!(super::config_path_with(config_home.clone(), &macports), xdg_config);
+
+        // Only the MacPorts system config exists.
+        std::fs::create_dir_all(macports.parent().unwrap()).unwrap();
+        std::fs::write(&macports, "notes = false\n").unwrap();
+        assert_eq!(super::config_path_with(config_home.clone(), &macports), macports);
+
+        // A user config wins over the system one.
+        std::fs::create_dir_all(xdg_config.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_config, "notes = true\n").unwrap();
+        assert_eq!(super::config_path_with(config_home, &macports), xdg_config);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
