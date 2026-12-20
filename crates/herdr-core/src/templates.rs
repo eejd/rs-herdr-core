@@ -35,7 +35,7 @@ pub struct TemplateInfo {
 }
 
 pub fn dir(paths: &Paths) -> PathBuf {
-    paths.config.parent().expect("config file has a dir").join("templates")
+    paths.config_dir().join("templates")
 }
 
 fn parse(name: &str, text: &str) -> Result<Template, String> {

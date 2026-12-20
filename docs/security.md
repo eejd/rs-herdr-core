@@ -64,7 +64,7 @@ See [machines](machines.md).
 | Unix config | `~/.config/herdr-core/config.toml` (MacPorts fallback: `/opt/local/etc/herdr/config.toml`) |
 | Windows state | `%LOCALAPPDATA%\herdr-core\<session>\` |
 | Windows config | `%APPDATA%\herdr-core\config.toml` |
-| Templates | A templates directory beside the config file |
+| Templates | `~/.config/herdr-core/templates` (beside the user config, even when the MacPorts config is used) |
 
 `XDG_STATE_HOME` and `XDG_CONFIG_HOME` override the state and config homes on both platforms.
 On a MacPorts install, a headless core reads `/opt/local/etc/herdr/config.toml` when no user config exists; the user config always wins.
