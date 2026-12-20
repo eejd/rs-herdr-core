@@ -59,7 +59,7 @@ kill, rm, wait and interrupt pick one when it's left out.
 Options: --json (default when piped; run and read print text), -V --version,
 --licenses (what hc includes, and their licenses).
 Per command: hc <command> --help
-Settings: ~/.config/herdr-core/config.toml (MacPorts fallback:
+Settings: ~/.config/herdr-core/config.toml (macOS MacPorts fallback:
 /opt/local/etc/herdr/config.toml). notes = false: hc types nothing
 on its own (no notes to parent agents, no <hc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.

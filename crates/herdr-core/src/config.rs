@@ -1,6 +1,6 @@
 //! `~/.config/herdr-core/config.toml` (or `$XDG_CONFIG_HOME/herdr-core/config.toml`),
-//! falling back to `/opt/local/etc/herdr/config.toml` on MacPorts installs. A
-//! missing file means defaults.
+//! falling back to `/opt/local/etc/herdr/config.toml` on macOS MacPorts installs.
+//! A missing file means defaults.
 
 use crate::rpc::RpcError;
 use serde::Deserialize;
@@ -109,7 +109,7 @@ fn invalid(message: String) -> RpcError {
     RpcError::new(
         "config",
         message,
-        "fix ~/.config/herdr-core/config.toml (on MacPorts: /opt/local/etc/herdr/config.toml)",
+        "fix ~/.config/herdr-core/config.toml (on macOS MacPorts: /opt/local/etc/herdr/config.toml)",
     )
 }
 
