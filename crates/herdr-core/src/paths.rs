@@ -17,11 +17,51 @@ fn xdg(var: &str, fallback: PathBuf) -> PathBuf {
     std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
 }
 
+/// The system config MacPorts installs for a headless core: `${prefix}/etc/<port>/`
+/// (ADR-0002), under the project name `herdr` rather than the binary name
+/// `herdr-core`. A user config wins when it exists. `/opt/local` is the standard
+/// MacPorts prefix; an installation with another prefix needs this path changed.
+pub(crate) const MACPORTS_CONFIG: &str = "/opt/local/etc/herdr/config.toml";
+
 pub(crate) fn config_path(config_home: PathBuf) -> PathBuf {
-    xdg("XDG_CONFIG_HOME", config_home).join("herdr-core").join("config.toml")
+    #[cfg(target_os = "macos")]
+    let macports: Option<&Path> = Some(Path::new(MACPORTS_CONFIG));
+    #[cfg(not(target_os = "macos"))]
+    let macports: Option<&Path> = None;
+    config_path_with(xdg("XDG_CONFIG_HOME", config_home), macports)
+}
+
+fn config_path_with(config_home: PathBuf, macports: Option<&Path>) -> PathBuf {
+    let xdg_config = config_home.join("herdr-core").join("config.toml");
+    if xdg_config.is_file() {
+        return xdg_config;
+    }
+    if let Some(macports) = macports
+        && macports.is_file()
+    {
+        return macports.to_path_buf();
+    }
+    xdg_config
+}
+
+/// Where user templates live: beside the user config, even when the config file
+/// being read is the MacPorts system fallback.
+fn config_dir_with(config: &Path, config_home: impl FnOnce() -> PathBuf) -> PathBuf {
+    if config == Path::new(MACPORTS_CONFIG) {
+        config_home().join("herdr-core")
+    } else {
+        config.parent().expect("config file has a dir").to_path_buf()
+    }
 }
 
 impl Paths {
+    pub fn config_dir(&self) -> PathBuf {
+        config_dir_with(&self.config, || {
+            let (_, config_home) = crate::platform::data_dirs();
+            xdg("XDG_CONFIG_HOME", config_home)
+        })
+    }
+
     pub fn from_env() -> Result<Paths, RpcError> {
         let session = session(std::env::var("HC_SESSION").ok())?;
         let (state_home, config_home) = crate::platform::data_dirs();
@@ -124,6 +164,15 @@ fn session(raw: Option<String>) -> Result<String, RpcError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn only_a_missing_state_file_starts_fresh() {
         let dir = std::env::temp_dir().join(format!("hc-state-test-{}", std::process::id()));
@@ -136,6 +185,50 @@ mod tests {
         super::write_atomic(&dir.join("ok.json"), b"[1,2]").unwrap();
         assert_eq!(super::read_state::<Vec<u32>>(&dir.join("ok.json")).unwrap(), [1, 2]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_user_config_wins_over_macports_and_a_missing_one_keeps_the_xdg_path() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp = TempDir(std::env::temp_dir().join(format!("hc-config-path-{}-{stamp}", std::process::id())));
+        let root = &temp.0;
+        let config_home = root.join("xdg");
+        let macports = root.join("macports/config.toml");
+        let xdg_config = config_home.join("herdr-core").join("config.toml");
+
+        // Neither exists: the XDG path is returned and a missing file means defaults.
+        assert_eq!(super::config_path_with(config_home.clone(), Some(&macports)), xdg_config);
+
+        // Only the MacPorts system config exists.
+        std::fs::create_dir_all(macports.parent().unwrap()).unwrap();
+        std::fs::write(&macports, "notes = false\n").unwrap();
+        assert_eq!(super::config_path_with(config_home.clone(), Some(&macports)), macports);
+
+        // A directory at the user config path is not a config file.
+        let dir_case = root.join("dir-case");
+        let dir_config = dir_case.join("herdr-core/config.toml");
+        std::fs::create_dir_all(&dir_config).unwrap();
+        assert_eq!(super::config_path_with(dir_case, Some(&macports)), macports);
+
+        // A user config wins over the system one; no MacPorts candidate behaves the same.
+        std::fs::create_dir_all(xdg_config.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_config, "notes = true\n").unwrap();
+        assert_eq!(super::config_path_with(config_home.clone(), Some(&macports)), xdg_config);
+        assert_eq!(super::config_path_with(config_home, None), xdg_config);
+    }
+
+    #[test]
+    fn templates_stay_beside_the_user_config_when_macports_supplies_the_config_file() {
+        let config_home = PathBuf::from("/home/test/.config");
+        assert_eq!(
+            super::config_dir_with(Path::new(super::MACPORTS_CONFIG), || config_home.clone()),
+            config_home.join("herdr-core")
+        );
+        let user = config_home.join("herdr-core").join("config.toml");
+        assert_eq!(
+            super::config_dir_with(&user, || panic!("user config does not need the XDG fallback")),
+            config_home.join("herdr-core")
+        );
     }
 
     #[test]
