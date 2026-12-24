@@ -241,8 +241,11 @@ fn spawn_failure_names_the_folder_and_logs_who_asked() {
     let s = Session::new();
     let (gone, locked) = (s.root.join("gone"), s.root.join("locked"));
     std::fs::create_dir(&locked).unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    for folder in [&gone, &locked] {
+    // No search permission, yet still removable with the session folder.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Root can enter it anyway.
+    let root = unsafe { libc::geteuid() } == 0;
+    for folder in [Some(&gone), (!root).then_some(&locked)].into_iter().flatten() {
         let folder = folder.display().to_string();
         let (_, err) = s.err(&["run", "--bg", "--cwd", &folder, "sleep", "100"]);
         assert_eq!(err["error"]["kind"], "spawn_failed");
