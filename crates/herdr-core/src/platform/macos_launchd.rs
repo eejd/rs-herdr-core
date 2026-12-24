@@ -251,13 +251,11 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let inherited = Inherited::capture(cmd, clean)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
-    let (domain, domain_warning) = match Domain::for_command(cmd) {
-        Ok(kind) => (kind.target(unsafe { libc::getuid() }), None),
-        Err(error) => {
-            let warning = format!("hc: {}; using gui launchd domain", error.message);
-            (Domain::Gui.target(unsafe { libc::getuid() }), Some(warning))
-        }
+    let (kind, domain_warning) = match Domain::for_command(cmd) {
+        Ok(kind) => (kind, None),
+        Err(error) => (Domain::Gui, Some(format!("hc: {}; using gui launchd domain", error.message))),
     };
+    let domain = kind.target(unsafe { libc::getuid() });
     remove_stale(&domain, now);
     remove_stale_dirs(Path::new("/tmp"), now);
     let dir =
@@ -281,7 +279,7 @@ fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
         eprintln!("{warning}");
         let _ = writeln!(log_file, "{warning}");
     }
-    let contents = plist(cmd, log, label, &socket, mask)?;
+    let contents = plist(cmd, log, label, &socket, mask, kind)?;
     let file = job.dir.join("job.plist");
     std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?.write_all(contents.as_bytes())?;
     let bootstrapped = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]);
@@ -518,7 +516,14 @@ fn stale_labels(list: &str, now: Duration) -> Vec<&str> {
         .collect()
 }
 
-fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode_t) -> io::Result<String> {
+fn plist(
+    cmd: &Command,
+    log: &Path,
+    label: &str,
+    socket: &Path,
+    mask: libc::mode_t,
+    domain: Domain,
+) -> io::Result<String> {
     let mut result = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>");
     let pair = |key: &str, value: &OsStr| -> io::Result<String> {
         Ok(format!("<key>{key}</key><string>{}</string>", xml(value)?))
@@ -545,6 +550,10 @@ fn plist(cmd: &Command, log: &Path, label: &str, socket: &Path, mask: libc::mode
         ("ProcessType", OsStr::new("Interactive")),
     ] {
         result.push_str(&pair(key, value)?);
+    }
+    // launchd refuses (EIO) a job without this in a user domain, which is a Background session.
+    if domain == Domain::User {
+        result.push_str(&pair("LimitLoadToSessionType", OsStr::new("Background"))?);
     }
     result.push_str(&format!("<key>RunAtLoad</key><false/><key>KeepAlive</key><false/><key>AbandonProcessGroup</key><true/><key>Umask</key><integer>{mask}</integer></dict></plist>"));
     Ok(result)
@@ -628,12 +637,14 @@ mod tests {
             let dir = crate::test_tmp().join(format!("hc-demand-{}", super::super::random_hex()));
             super::super::private_dir(&dir).unwrap();
             let mut job = Job { dir, target: format!("{domain}/{label}"), loaded: false };
+            let program = Command::new("/usr/bin/true");
             let contents =
-                plist(&Command::new("/usr/bin/true"), &job.dir.join("core.log"), &label, &job.dir.join("ready"), 0o077)
-                    .unwrap();
+                plist(&program, &job.dir.join("core.log"), &label, &job.dir.join("ready"), 0o077, kind).unwrap();
             let file = job.dir.join("job.plist");
             std::fs::write(&file, contents).unwrap();
             if let Err(error) = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]) {
+                // A GUI domain may refuse a caller outside its session; a user domain that exists may not.
+                assert!(kind == Domain::Gui, "{domain}: bootstrap refused: {error}");
                 eprintln!("skipping: launchd domain {domain} bootstrap denied: {error}");
                 continue;
             }
@@ -663,7 +674,8 @@ mod tests {
     fn job_preserves_the_command_and_never_relaunches() {
         let mut cmd = Command::new("/a<&>/hc");
         cmd.arg("serve").env("LESS_TERMCAP_md", "\x1b[1m\r").env_remove("HOME");
-        let job = plist(&cmd, Path::new("/state/core.log"), "test", Path::new("/private/job"), 0o027).unwrap();
+        let job =
+            plist(&cmd, Path::new("/state/core.log"), "test", Path::new("/private/job"), 0o027, Domain::Gui).unwrap();
         assert!(job.contains("<string>/a&lt;&amp;&gt;/hc</string><string>--hc-launchd</string>"));
         assert!(!job.contains("<string>serve</string>"));
         assert!(!job.contains("LESS_TERMCAP_md"));
