@@ -236,6 +236,29 @@ fn spawn_failure_is_reported_and_leaves_nothing_running() {
 }
 
 #[test]
+fn spawn_failure_names_the_folder_and_logs_who_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Session::new();
+    let (gone, locked) = (s.root.join("gone"), s.root.join("locked"));
+    std::fs::create_dir(&locked).unwrap();
+    // No search permission, yet still removable with the session folder.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Root can enter it anyway.
+    let root = unsafe { libc::geteuid() } == 0;
+    for folder in [Some(&gone), (!root).then_some(&locked)].into_iter().flatten() {
+        let folder = folder.display().to_string();
+        let (_, err) = s.err(&["run", "--bg", "--cwd", &folder, "sleep", "100"]);
+        assert_eq!(err["error"]["kind"], "spawn_failed");
+        let message = err["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("in folder {folder:?}")), "{message}");
+        let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
+        let caller = format!("caller Some(\"ppid:{}\")", std::process::id());
+        let asked = format!("requested folder Some({folder:?})");
+        assert!(log.lines().any(|l| l.contains(&asked) && l.contains(&caller)), "{log}");
+    }
+}
+
+#[test]
 fn names_are_unique_among_live_terminals() {
     let s = Session::new();
     let a = run(&s, &["--name", "worker", "sleep", "100"]);
