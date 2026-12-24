@@ -42,13 +42,13 @@ pub fn current() -> Option<LoginSession> {
                 return None;
             }
         };
-        let launchd = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--hc-launchd"));
-        Some(identity(audit, launchd))
+        Some(identity(audit))
     })
 }
 
-fn identity(audit: AuditInfo, launchd: bool) -> LoginSession {
-    LoginSession { id: audit.session, user: unsafe { libc::geteuid() }, gui: Some(launchd || audit.flags & 0x10 != 0) }
+/// Only the audit flag says GUI: a core launchd started in `user/<uid>` has its own session without it.
+fn identity(audit: AuditInfo) -> LoginSession {
+    LoginSession { id: audit.session, user: unsafe { libc::geteuid() }, gui: Some(audit.flags & 0x10 != 0) }
 }
 
 pub fn connect(paths: &Paths) -> Result<super::Stream, RpcError> {
@@ -125,11 +125,18 @@ mod tests {
 
     #[test]
     fn a_graphic_core_remains_repairable_after_its_login_domain_is_gone() {
-        let stale = identity(AuditInfo { session: u32::MAX - 1, flags: 0x10, ..AuditInfo::default() }, false);
+        let stale = identity(AuditInfo { session: u32::MAX - 1, flags: 0x10, ..AuditInfo::default() });
         assert!(!usable(stale.id));
         assert_eq!(stale.gui, Some(true));
         let local = LoginSession { id: super::audit().unwrap().session, ..stale };
         assert!(local.replaces(Some(stale)));
+    }
+
+    #[test]
+    fn a_gui_login_leaves_a_background_core_alone() {
+        let core = identity(AuditInfo { session: 10, ..AuditInfo::default() });
+        let local = identity(AuditInfo { session: 20, flags: 0x10, ..AuditInfo::default() });
+        assert!(!local.replaces(Some(core)));
     }
 
     #[test]

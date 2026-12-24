@@ -643,8 +643,11 @@ mod tests {
             let file = job.dir.join("job.plist");
             std::fs::write(&file, contents).unwrap();
             if let Err(error) = launchctl(&[OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]) {
-                // A GUI domain may refuse a caller outside its session; a user domain that exists may not.
-                assert!(kind == Domain::Gui, "{domain}: bootstrap refused: {error}");
+                // A GUI domain may refuse a caller outside its session. A user domain that exists may
+                // only refuse for lack of permission: anything else is a bad job.
+                let denied = ["Operation not permitted", "Not privileged", "Permission denied"];
+                let denied = denied.iter().any(|reason| error.to_string().contains(reason));
+                assert!(kind == Domain::Gui || denied, "{domain}: bootstrap refused: {error}");
                 eprintln!("skipping: launchd domain {domain} bootstrap denied: {error}");
                 continue;
             }
