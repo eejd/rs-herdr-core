@@ -46,7 +46,9 @@ starts from SSH or launchd.
 On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml` starts
 new cores in the background `user/<uid>` launchd domain, which survives GUI
 logout/login; the default is `gui`. `HC_LAUNCHD_DOMAIN` overrides it. SSH starts
-still stay direct.
+still stay direct. A `user` core is outside the GUI login: it gets none of that
+login's launchd environment, such as `SSH_AUTH_SOCK`, unless the program starting
+it passes it on.
 
 See [security](docs/security.md) for the trust and signing details.
 

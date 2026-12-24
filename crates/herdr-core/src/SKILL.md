@@ -111,7 +111,7 @@ hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
   affects every terminal.
 - On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml`
   starts new cores in the background `user/<uid>` domain, which survives GUI
-  logout/login; the default is `gui`.
+  logout/login; the default is `gui`. A `user` core is outside the GUI login.
 - On macOS, a headless or MacPorts-installed core reads
   `/opt/local/etc/herdr/config.toml` when no user config exists.
 - The MacPorts `herdr-core-local +daemon` variant installs a system
