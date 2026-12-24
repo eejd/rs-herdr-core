@@ -169,7 +169,7 @@ pub(super) async fn start(
         terminal.holder = Some(instance);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
-        let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
+        let spawn = proto::Spawn { argv: p.argv, env, cwd: cwd.clone(), cols, rows };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
@@ -196,10 +196,18 @@ pub(super) async fn start(
                 st.screens.remove(&id);
                 core.remove(&mut st, id);
             }
+            // Remote routing and clients match the no-answer message exactly: leave it as is.
             let error = match other {
-                Ok(Ok(Err(e))) => e,
+                Ok(Ok(Err(e))) => format!("{e} in folder {cwd:?}"),
                 _ => "the holder did not answer".into(),
             };
+            let _ = writeln!(
+                io::stderr(),
+                "core: {}: {error}; requested folder {:?}, caller {:?}",
+                crate::terminals::address(id),
+                p.cwd,
+                p.caller
+            );
             Err(RpcError::new("spawn_failed", error, "check the program name and cwd"))
         }
     }
