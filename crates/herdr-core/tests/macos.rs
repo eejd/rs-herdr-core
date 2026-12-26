@@ -309,9 +309,15 @@ fn user_session(by_config: bool) -> Session {
     s
 }
 
-/// Output of a command that must fail by itself; a core serving in-process would never end.
 fn refused(cmd: &mut Command) -> String {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let error = String::from_utf8(failed(cmd, Stdio::piped()).stderr).unwrap();
+    assert!(error.contains("refusing direct start"), "{cmd:?}: {error}");
+    error
+}
+
+/// Output of a command that must fail by itself; a core serving in-process would never end.
+fn failed(cmd: &mut Command, stderr: Stdio) -> std::process::Output {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr).spawn().unwrap();
     let start = std::time::Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > std::time::Duration::from_secs(10) {
@@ -322,10 +328,8 @@ fn refused(cmd: &mut Command) -> String {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let out = child.wait_with_output().unwrap();
-    let error = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(!out.status.success(), "{cmd:?}: {error}");
-    assert!(error.contains("refusing direct start"), "{cmd:?}: {error}");
-    error
+    assert!(!out.status.success(), "{cmd:?}: {out:?}");
+    out
 }
 
 #[test]
@@ -355,6 +359,13 @@ fn a_failed_user_domain_launch_never_starts_directly() {
             assert!(!s.socket().exists(), "{args:?} left a core");
         }
         std::fs::remove_dir(&log).unwrap();
+        // An older launcher starts a detached core with the log as its stderr.
+        let stderr = std::fs::File::create(&log).unwrap();
+        let mut cmd = s.cmd();
+        cmd.arg("serve").env("HC_LAUNCHD_DIRECT", std::process::id().to_string()).current_dir(&cwd);
+        failed(&mut cmd, stderr.into());
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.matches("refusing direct start").count(), 1, "{log}");
     }
 }
 
@@ -488,7 +499,10 @@ fn gui_and_ssh_cores_keep_the_callers_ssh_agent() {
             s.env.push(("SSH_CONNECTION".into(), "test".into()));
         }
         let (_listener, path) = live_agent(&mut s);
-        s.json(&["server", "start"]);
+        let pid = s.json(&["server", "start"])["pid"].as_i64().unwrap();
+        if !ssh && !independent(&s, pid) {
+            continue;
+        }
         assert_eq!(String::from_utf8_lossy(&s.hc(&["exec", AGENT]).stdout), format!("agent={path}."), "ssh {ssh}");
     }
 }

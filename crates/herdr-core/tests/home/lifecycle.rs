@@ -39,6 +39,53 @@ fn home_outlives_its_launching_terminal_and_recreates_its_socket_directory() {
     assert!(daemon.wait().unwrap().success());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_older_launchers_direct_home_moves_to_the_user_domain_or_refuses() {
+    use std::process::Stdio;
+    let domain = format!("user/{}", unsafe { libc::getuid() });
+    if !std::process::Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success() {
+        eprintln!("skipping: no user launchd domain");
+        return;
+    }
+    let home = Home::new();
+    home.0.json(&["home", "stop"]);
+    let broken = home.0.root.join("line\rbreak");
+    std::fs::create_dir(&broken).unwrap();
+    for (cwd, starts) in [(&broken, false), (&home.0.root, true)] {
+        let mut launcher = home
+            .0
+            .cmd()
+            .args(["home", "serve"])
+            .env("HC_LAUNCHD_DOMAIN", "user")
+            .env("HC_LAUNCHD_DIRECT", std::process::id().to_string())
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Serving in this process would never end.
+        let start = Instant::now();
+        while launcher.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                launcher.kill().unwrap();
+                launcher.wait().unwrap();
+                panic!("Home kept running in its launcher's session");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = launcher.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), starts, "{error}");
+        assert_eq!(error.contains("refusing direct start"), !starts, "{error}");
+        if starts {
+            eventually(Duration::from_secs(5), || home.0.hc(&["home", "ls"]).status.success());
+        } else {
+            assert!(!home.0.hc(&["home", "ls"]).status.success(), "a refused Home must not serve");
+        }
+    }
+}
+
 #[test]
 fn home_init_reports_the_bind_failure_without_waiting_for_startup() {
     let session = Session::new();

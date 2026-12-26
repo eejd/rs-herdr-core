@@ -194,7 +194,7 @@ pub fn startup() -> bool {
     true
 }
 
-/// A launchd core outside the GUI login. An unknown session counts as outside.
+/// A core or Home launchd runs outside the GUI login. An unknown session counts as outside.
 pub(super) fn background_job() -> bool {
     sentinel() && super::login_session().and_then(|session| session.gui) != Some(true)
 }
@@ -207,12 +207,7 @@ fn sentinel() -> bool {
 /// Also catches the first fixed core started directly by an OLD updater.
 /// Returns when this process may serve itself; an error means it must not.
 pub fn prepare_core(paths: &crate::paths::Paths) -> io::Result<()> {
-    let direct = std::env::var(DIRECT).ok().and_then(|pid| pid.parse::<u32>().ok()) == Some(super::parent_pid());
-    // Scope the bypass to its immediate launcher: an older binary may ignore
-    // it and pass it on during a later update. That must not skip the escape.
-    unsafe {
-        std::env::remove_var(DIRECT);
-    }
+    let direct = direct();
     if sentinel() || ssh() {
         return Ok(());
     }
@@ -222,16 +217,39 @@ pub fn prepare_core(paths: &crate::paths::Paths) -> io::Result<()> {
         return Ok(());
     }
     let log = paths.state.join("core.log");
-    let result = (|| {
-        paths.create_dirs()?;
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("serve");
-        launch(&cmd, &log, false, kind, domain_warning)
-    })();
-    match result {
-        Ok(()) => std::process::exit(0),
-        Err(error) => launch_failed(kind, &log, error),
+    let result = paths.create_dirs().and_then(|()| relaunch(&["serve"], &log, kind, domain_warning));
+    result.or_else(|error| launch_failed(kind, &log, error))
+}
+
+/// Like `prepare_core`, but `home serve` is also a foreground command: only an
+/// older launcher's fallback from the user domain has to move.
+pub fn prepare_home(log: &Path) -> io::Result<()> {
+    if !direct() || sentinel() || ssh() {
+        return Ok(());
     }
+    let (kind, domain_warning) = launch_domain(None);
+    if kind == Domain::Gui {
+        return Ok(());
+    }
+    relaunch(&["home", "serve"], log, kind, domain_warning).or_else(|error| launch_failed(kind, log, error))
+}
+
+/// Whether our immediate launcher already tried launchd. An older binary may ignore the
+/// marker and pass it on during a later update; that must not skip the escape.
+fn direct() -> bool {
+    let direct = std::env::var(DIRECT).ok().and_then(|pid| pid.parse::<u32>().ok()) == Some(super::parent_pid());
+    unsafe {
+        std::env::remove_var(DIRECT);
+    }
+    direct
+}
+
+/// Returns only if launchd did not take over.
+fn relaunch(args: &[&str], log: &Path, kind: Domain, domain_warning: Option<String>) -> io::Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(args);
+    launch(&cmd, log, false, kind, domain_warning)?;
+    std::process::exit(0)
 }
 
 fn ssh() -> bool {
@@ -279,8 +297,18 @@ fn launch_failed(kind: Domain, log: &Path, error: io::Error) -> io::Result<()> {
     let domain = kind.target(unsafe { libc::getuid() });
     let refusal =
         io::Error::new(error.kind(), format!("launchd startup failed for {domain}; refusing direct start: {error}"));
-    append(&format!("hc: {refusal}"));
+    // The command reports the error too: do not log it twice if an older launcher made the log its stderr.
+    if !stderr_is(log) {
+        append(&format!("hc: {refusal}"));
+    }
     Err(refusal)
+}
+
+fn stderr_is(log: &Path) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let stderr = io::stderr().as_fd().try_clone_to_owned().and_then(|fd| std::fs::File::from(fd).metadata());
+    matches!((stderr, std::fs::metadata(log)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 
 fn launch(cmd: &Command, log: &Path, clean: bool, kind: Domain, domain_warning: Option<String>) -> io::Result<()> {
@@ -395,6 +423,10 @@ fn receive(socket: &Path) -> io::Result<()> {
     ready.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let inherited: Inherited = serde_json::from_reader(&mut ready)?;
     inherited.restore()?;
+    // An older launcher passes its login's agent on.
+    if background_job() {
+        unsafe { std::env::remove_var("SSH_AUTH_SOCK") };
+    }
     ready.write_all(&[1])
 }
 

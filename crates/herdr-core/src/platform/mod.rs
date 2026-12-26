@@ -264,6 +264,14 @@ pub fn prepare_core(paths: &crate::paths::Paths) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The same for a `home serve` that an older launcher started directly after launchd failed.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(crate) fn prepare_home(log: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    macos_launchd::prepare_home(log)?;
+    Ok(())
+}
+
 /// A macOS core launchd runs outside the GUI login; it must not keep that login's SSH agent.
 pub(crate) fn background_job() -> bool {
     #[cfg(target_os = "macos")]

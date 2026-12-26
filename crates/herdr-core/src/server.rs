@@ -79,7 +79,7 @@ pub fn serve() -> io::Result<()> {
     let _ = platform::login_session();
     unsafe {
         crate::restart::restore(&paths);
-        // The saved environment, or an older launcher, may have brought a login's agent back.
+        // The saved environment may have brought a login's agent back.
         if platform::background_job() {
             std::env::remove_var("SSH_AUTH_SOCK");
         }
