@@ -218,7 +218,7 @@ pub fn prepare_core(paths: &crate::paths::Paths) -> io::Result<()> {
     }
     let log = paths.state.join("core.log");
     let result = paths.create_dirs().and_then(|()| relaunch(&["serve"], &log, kind, domain_warning));
-    result.or_else(|error| launch_failed(kind, &log, error))
+    result.or_else(|error| launch_failed(kind, &log, error, stderr_is(&log)))
 }
 
 /// Like `prepare_core`, but `home serve` is also a foreground command: only an
@@ -231,7 +231,8 @@ pub fn prepare_home(log: &Path) -> io::Result<()> {
     if kind == Domain::Gui {
         return Ok(());
     }
-    relaunch(&["home", "serve"], log, kind, domain_warning).or_else(|error| launch_failed(kind, log, error))
+    let result = relaunch(&["home", "serve"], log, kind, domain_warning);
+    result.or_else(|error| launch_failed(kind, log, error, stderr_is(log)))
 }
 
 /// Whether our immediate launcher already tried launchd. An older binary may ignore the
@@ -265,7 +266,7 @@ pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> io::Result<bool> {
     }
     let (kind, domain_warning) = launch_domain(Some(cmd));
     if let Err(error) = launch(cmd, log, clean, kind, domain_warning) {
-        launch_failed(kind, log, error)?;
+        launch_failed(kind, log, error, false)?;
         // Do not retry in a directly spawned fixed binary after a failure.
         cmd.env(DIRECT, std::process::id().to_string());
         return Ok(false);
@@ -281,8 +282,9 @@ fn launch_domain(cmd: Option<&Command>) -> (Domain, Option<String>) {
 }
 
 /// Only a gui launch may fall back: a direct start runs in the caller's session,
-/// which is what choosing the user domain rules out.
-fn launch_failed(kind: Domain, log: &Path, error: io::Error) -> io::Result<()> {
+/// which is what choosing the user domain rules out. `logged`: the refusal
+/// reaches `log` anyway, as the stderr of a `serve` that exits with it.
+fn launch_failed(kind: Domain, log: &Path, error: io::Error, logged: bool) -> io::Result<()> {
     let append = |reason: &str| {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = writeln!(file, "{reason}");
@@ -297,13 +299,13 @@ fn launch_failed(kind: Domain, log: &Path, error: io::Error) -> io::Result<()> {
     let domain = kind.target(unsafe { libc::getuid() });
     let refusal =
         io::Error::new(error.kind(), format!("launchd startup failed for {domain}; refusing direct start: {error}"));
-    // The command reports the error too: do not log it twice if an older launcher made the log its stderr.
-    if !stderr_is(log) {
+    if !logged {
         append(&format!("hc: {refusal}"));
     }
     Err(refusal)
 }
 
+/// An older launcher starts its detached core or Home this way.
 fn stderr_is(log: &Path) -> bool {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;

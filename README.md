@@ -47,10 +47,9 @@ On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml` starts
 new cores in the background `user/<uid>` launchd domain, which survives GUI
 logout/login; the default is `gui`. `HC_LAUNCHD_DOMAIN` overrides it. If launchd
 cannot start a `user` core, the command fails instead of starting it in your
-login. SSH starts still stay direct. A `user` core is outside the GUI login: it
-gets only what its launcher passes on, and never `SSH_AUTH_SOCK`, even after
-`hc server restart --fresh`. Terminals that were already running keep what they
-had.
+login. SSH starts still stay direct. A `user` core is outside the GUI login and
+does not inherit `SSH_AUTH_SOCK`, even after `hc server restart --fresh`.
+Terminals that were already running keep what they had.
 
 See [security](docs/security.md) for the trust and signing details.
 
