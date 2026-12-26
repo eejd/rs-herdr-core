@@ -77,7 +77,13 @@ pub fn serve() -> io::Result<()> {
     io::Write::write_all(&mut lock, paths.socket.as_os_str().as_encoded_bytes())?;
     // The winning serve is still single-threaded, including when launched by an old holder.
     let _ = platform::login_session();
-    unsafe { crate::restart::restore(&paths) };
+    unsafe {
+        crate::restart::restore(&paths);
+        // The saved environment may have brought a login's agent back.
+        if platform::background_job() {
+            std::env::remove_var("SSH_AUTH_SOCK");
+        }
+    }
     let info = load_identity(&paths.state, platform::machine_id())?;
     let socket = paths.socket.clone();
     let _shutdown_watch = platform::monitor_host_shutdown();

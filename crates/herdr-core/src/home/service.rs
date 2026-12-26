@@ -328,8 +328,9 @@ fn run_service_command(cmd: HomeCmd) -> io::Result<Value> {
         HomeCmd::Serve => {
             let startup_failure =
                 std::env::var_os(START_ERROR).map(PathBuf::from).unwrap_or_else(|| location.state.join("start-error"));
-            let result =
-                serve_runtime().and_then(|runtime| runtime.block_on(daemon::serve(location, &startup_failure)));
+            let result = platform::prepare_home(&location.state.join("home.log"))
+                .and_then(|()| serve_runtime())
+                .and_then(|runtime| runtime.block_on(daemon::serve(location, &startup_failure)));
             if let Err(reason) = &result {
                 let _ = write_secret(&startup_failure, reason.to_string().as_bytes());
             }

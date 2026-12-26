@@ -396,7 +396,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
         Cmd::Serve => {
             // Serving starts single-threaded. Never pass this core's parent pane token on.
             unsafe { std::env::remove_var(crate::resume::TOKEN) };
-            crate::platform::prepare_core();
+            crate::platform::prepare_core(&paths).map_err(|e| RpcError::internal(e.to_string()))?;
             crate::server::serve().map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(None);
         }

@@ -111,12 +111,17 @@ hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
   affects every terminal.
 - On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml`
   starts new cores in the background `user/<uid>` domain, which survives GUI
-  logout/login; the default is `gui`. A `user` core is outside the GUI login.
+  logout/login; the default is `gui`. A `user` core is outside the GUI login,
+  and its terminals get no inherited `SSH_AUTH_SOCK`; pass one to a single
+  program if it needs it. If launchd refuses a `user` start, `hc` fails with
+  "refusing direct start" and the cause (also in `core.log`): fix that, don't
+  work around it. A core started over SSH stays direct and keeps its agent.
 - On macOS, a headless or MacPorts-installed core reads
   `/opt/local/etc/herdr/config.toml` when no user config exists.
-- The MacPorts `herdr-core-local +daemon` variant installs a system
-  LaunchDaemon running `herdr-core serve` as root under launchd; `sudo port
-  load herdr-core-local` starts it and `sudo port unload` stops it.
+- The MacPorts `herdr-core-local` startup item is off until the user runs
+  `sudo port load herdr-core-local` from their own account; it starts their
+  core in the `user` domain, as them. `sudo port unload` only disables that:
+  a running core stays until `hc server stop`, which ends its terminals.
 - Tests that need their own core use their own `HC_SESSION` and scratch
   XDG folders.
 - Errors come as `{error: {kind, message, hint}}`; the hint says what to do.

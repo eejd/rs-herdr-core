@@ -284,13 +284,227 @@ fn launchd_failure_logs_once_and_preserves_direct_start() {
     let s = Session::new();
     let cwd = s.root.join("line\rbreak");
     std::fs::create_dir(&cwd).unwrap();
-    let out = s.cmd().current_dir(cwd).args(["server", "status"]).output().unwrap();
+    let out = s.cmd().env("HC_LAUNCHD_DOMAIN", "gui").current_dir(cwd).args(["server", "status"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let status: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(coalition(status["pid"].as_i64().unwrap()), coalition(std::process::id() as i64));
     let log = std::fs::read_to_string(s.root.join("state/herdr-core/test/core.log")).unwrap();
     assert_eq!(log.matches("launchd startup failed; starting directly").count(), 1, "{log}");
     assert!(log.contains("XML control character"), "{log}");
+}
+
+fn configure_domain(s: &Session, domain: &str) {
+    let dir = s.root.join("config/herdr-core");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), format!("launchd_domain = \"{domain}\"\n")).unwrap();
+}
+
+/// Selects the user domain by config alone, or by the environment over a gui config.
+fn user_session(by_config: bool) -> Session {
+    let mut s = Session::new();
+    configure_domain(&s, if by_config { "user" } else { "gui" });
+    if !by_config {
+        s.env.push(("HC_LAUNCHD_DOMAIN".into(), "user".into()));
+    }
+    s
+}
+
+fn refused(cmd: &mut Command) -> String {
+    let error = String::from_utf8(failed(cmd, Stdio::piped()).stderr).unwrap();
+    assert!(error.contains("refusing direct start"), "{cmd:?}: {error}");
+    error
+}
+
+/// Output of a command that must fail by itself; a core serving in-process would never end.
+fn failed(cmd: &mut Command, stderr: Stdio) -> std::process::Output {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("still running instead of refusing: {cmd:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "{cmd:?}: {out:?}");
+    out
+}
+
+#[test]
+fn a_failed_user_domain_launch_never_starts_directly() {
+    for by_config in [true, false] {
+        let s = user_session(by_config);
+        let cwd = s.root.join("line\rbreak");
+        std::fs::create_dir(&cwd).unwrap();
+        let log = s.root.join("state/herdr-core/test/core.log");
+        let starts = [["server", "status"], ["server", "start"], ["--json", "serve"]];
+        for (tries, args) in starts.iter().enumerate() {
+            let mut cmd = s.cmd();
+            // What an older launcher passes when its own launch failed.
+            cmd.env("HC_LAUNCHD_DIRECT", std::process::id().to_string());
+            let error = refused(cmd.current_dir(&cwd).args(args));
+            assert!(error.contains("XML control character"), "{args:?}: {error}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(log.matches("refusing direct start").count(), tries + 1, "{args:?}: {log}");
+            assert!(!log.contains("starting directly"), "{args:?}: {log}");
+            assert!(!s.socket().exists(), "{args:?} left a core");
+        }
+        // The command still says why when it cannot log.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        for args in [["server", "status"], ["--json", "serve"]] {
+            refused(s.cmd().args(args));
+            assert!(!s.socket().exists(), "{args:?} left a core");
+        }
+        std::fs::remove_dir(&log).unwrap();
+        // An older launcher starts a detached core with the log as its stderr.
+        let stderr = std::fs::File::create(&log).unwrap();
+        let mut cmd = s.cmd();
+        cmd.arg("serve").env("HC_LAUNCHD_DIRECT", std::process::id().to_string()).current_dir(&cwd);
+        failed(&mut cmd, stderr.into());
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(log.matches("refusing direct start").count(), 1, "{log}");
+    }
+}
+
+#[test]
+fn a_home_honors_its_commands_launchd_domain_when_the_launch_fails() {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        eprintln!("skipping: SSH starts bypass launchd");
+        return;
+    }
+    let s = Session::new();
+    let cwd = s.root.join("line\rbreak");
+    std::fs::create_dir(&cwd).unwrap();
+    let log = s.root.join("home.log");
+    let mut cmd = s.cmd();
+    cmd.args(["home", "serve"]).current_dir(cwd).env("HC_LAUNCHD_DOMAIN", "user");
+    let error = herdr_core::platform::spawn_core_job(&mut cmd, &log, true).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("refusing direct start"), "{error}");
+    assert!(!cmd.get_envs().any(|(key, _)| key == "HC_LAUNCHD_DIRECT"));
+    cmd.env("HC_LAUNCHD_DOMAIN", "gui");
+    assert!(!herdr_core::platform::spawn_core_job(&mut cmd, &log, true).unwrap(), "a gui launch may fall back");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("refusing direct start").count(), 1, "{log}");
+    assert_eq!(log.matches("starting directly").count(), 1, "{log}");
+}
+
+const AGENT: &str = "printf 'agent=%s.' \"${SSH_AUTH_SOCK-unset}\"";
+
+fn live_agent(s: &mut Session) -> (std::os::unix::net::UnixListener, String) {
+    let path = s.root.join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    s.env.push(("SSH_AUTH_SOCK".into(), path.clone()));
+    (listener, path)
+}
+
+/// Whether this core runs in the user domain rather than in the test's own session.
+fn background(s: &Session) -> bool {
+    let out = s.hc(&["exec", "/bin/launchctl", "managername"]);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).trim() == "Background"
+}
+
+fn assert_no_agent(s: &Session) -> String {
+    assert_eq!(String::from_utf8_lossy(&s.hc(&["exec", AGENT]).stdout), "agent=unset.");
+    let terminal = run(s, &["sh", "-c", &format!("{AGENT}; exec sleep 300")]);
+    wait_until("terminal output", || text(s, &terminal).contains("agent="));
+    assert!(text(s, &terminal).contains("agent=unset."), "{}", text(s, &terminal));
+    terminal
+}
+
+fn user_domain() -> bool {
+    let domain = format!("user/{}", unsafe { libc::getuid() });
+    let available = Command::new("/bin/launchctl").args(["print", &domain]).output().unwrap().status.success();
+    if !available {
+        eprintln!("skipping: no user launchd domain");
+    }
+    available
+}
+
+#[test]
+fn a_background_core_passes_on_only_an_explicit_ssh_agent() {
+    if !user_domain() {
+        return;
+    }
+    for (by_config, start) in [(true, "status"), (false, "start")] {
+        let mut s = user_session(by_config);
+        let (_listener, _) = live_agent(&mut s);
+        s.json(&["server", start]);
+        assert!(background(&s), "the core must run in the user domain");
+        let kept = assert_no_agent(&s);
+        let pid = get(&s, &kept)["pid"].clone();
+        for restart in [&["server", "restart"][..], &["server", "restart", "--fresh"]] {
+            let core = s.json(&["server", "status"])["pid"].clone();
+            s.json(restart);
+            wait_until("new core", || s.json(&["server", "status"])["pid"] != core);
+            assert!(background(&s), "{restart:?}");
+            assert_no_agent(&s);
+            assert_eq!(get(&s, &kept)["pid"], pid, "{restart:?} kept the terminal");
+        }
+        let params = serde_json::json!({
+            "env": {"SSH_AUTH_SOCK": "/explicit"}, "argv": ["sh", "-c", AGENT], "wait": true,
+        });
+        let reply = s.connect().call(1, "terminal.run", params);
+        assert_eq!(reply["result"]["output"].as_str().unwrap().trim(), "agent=/explicit.", "{reply}");
+        assert_no_agent(&s);
+    }
+}
+
+#[test]
+fn a_holder_starting_a_background_core_drops_the_saved_ssh_agent() {
+    if !user_domain() {
+        return;
+    }
+    let mut s = user_session(true);
+    let (_listener, _) = live_agent(&mut s);
+    s.env.push(("HC_HOLDER_GRACE_MS".into(), "100".into()));
+    let terminal = run(&s, &["sleep", "100"]);
+    let pid = get(&s, &terminal)["pid"].clone();
+    let core = s.json(&["server", "status"])["pid"].clone();
+    let mut environment: std::collections::BTreeMap<_, _> = s
+        .cmd()
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned())))
+        .collect();
+    environment.insert("HC_CALLER_ONLY".into(), "fresh".into());
+    let reply = s.connect().call(1, "server.restart", serde_json::json!({"environment": environment}));
+    assert!(reply.get("error").is_none(), "{reply}");
+    // Connect only: the holder must launch the successor, never this test.
+    wait_until("holder starts the replacement core", || {
+        let Ok(stream) = herdr_core::platform::connect(&s.socket()) else { return false };
+        herdr_core::client::call(&stream, "server.status", serde_json::json!({}))
+            .is_ok_and(|status| status["pid"] != core)
+    });
+    assert!(background(&s));
+    assert_eq!(s.hc(&["exec", "printf '%s' \"$HC_CALLER_ONLY\""]).stdout, b"fresh", "the saved environment applied");
+    assert_no_agent(&s);
+    assert_eq!(get(&s, &terminal)["pid"], pid);
+}
+
+#[test]
+fn gui_and_ssh_cores_keep_the_callers_ssh_agent() {
+    for ssh in [true, false] {
+        if !ssh && !gui() {
+            continue;
+        }
+        let mut s = Session::new();
+        // SSH bypasses launchd whatever the domain.
+        configure_domain(&s, if ssh { "user" } else { "gui" });
+        if ssh {
+            s.env.push(("SSH_CONNECTION".into(), "test".into()));
+        }
+        let (_listener, path) = live_agent(&mut s);
+        let pid = s.json(&["server", "start"])["pid"].as_i64().unwrap();
+        if !ssh && !independent(&s, pid) {
+            continue;
+        }
+        assert_eq!(String::from_utf8_lossy(&s.hc(&["exec", AGENT]).stdout), format!("agent={path}."), "ssh {ssh}");
+    }
 }
 
 #[test]

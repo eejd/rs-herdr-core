@@ -33,8 +33,10 @@ impl Domain {
         }
     }
 
-    fn for_command(cmd: &Command) -> Result<Self, crate::rpc::RpcError> {
-        if let Some((_, Some(value))) = cmd.get_envs().filter(|(key, _)| *key == OsStr::new(DOMAIN)).last() {
+    /// `None` when this process moves itself: only its own environment and config can choose.
+    fn for_command(cmd: Option<&Command>) -> Result<Self, crate::rpc::RpcError> {
+        let chosen = cmd.and_then(|cmd| cmd.get_envs().filter(|(key, _)| *key == OsStr::new(DOMAIN)).last());
+        if let Some((_, Some(value))) = chosen {
             return Ok(Self::parse(Some(value)));
         }
         if let Some(value) = std::env::var_os(DOMAIN) {
@@ -66,7 +68,7 @@ struct Inherited {
 }
 
 impl Inherited {
-    fn capture(cmd: &Command, clean: bool) -> io::Result<Self> {
+    fn capture(cmd: &Command, clean: bool, kind: Domain) -> io::Result<Self> {
         let mut env: BTreeMap<_, _> = if clean { BTreeMap::new() } else { std::env::vars_os().collect() };
         let mut unset = Vec::new();
         for (key, value) in cmd.get_envs() {
@@ -83,6 +85,11 @@ impl Inherited {
         for key in [DETACH, DIRECT, "XPC_FLAGS", "_HC_RESPONSIBLE_PID"] {
             env.remove(OsStr::new(key));
             unset.push(key.as_bytes().to_vec());
+        }
+        if kind == Domain::User {
+            // Any agent here belongs to a login. Unset it even if absent: the domain may supply one.
+            env.remove(OsStr::new("SSH_AUTH_SOCK"));
+            unset.push(b"SSH_AUTH_SOCK".to_vec());
         }
         if clean {
             // The launchd domain can supply defaults, but cannot pick another session.
@@ -187,35 +194,63 @@ pub fn startup() -> bool {
     true
 }
 
+/// A core or Home launchd runs outside the GUI login. An unknown session counts as outside.
+pub(super) fn background_job() -> bool {
+    sentinel() && super::login_session().and_then(|session| session.gui) != Some(true)
+}
+
+fn sentinel() -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(OsStr::new(SENTINEL))
+}
+
 /// Called only after parsing a real Cmd::Serve, so help/errors never launch.
 /// Also catches the first fixed core started directly by an OLD updater.
-pub fn prepare_core() {
+/// Returns when this process may serve itself; an error means it must not.
+pub fn prepare_core(paths: &crate::paths::Paths) -> io::Result<()> {
+    let direct = direct();
+    if sentinel() || ssh() {
+        return Ok(());
+    }
+    let (kind, domain_warning) = launch_domain(None);
+    // An older launcher also falls back from the user domain, which must never start directly.
+    if direct && kind == Domain::Gui {
+        return Ok(());
+    }
+    let log = paths.state.join("core.log");
+    let result = paths.create_dirs().and_then(|()| relaunch(&["serve"], &log, kind, domain_warning));
+    result.or_else(|error| launch_failed(kind, &log, error, stderr_is(&log)))
+}
+
+/// Like `prepare_core`, but `home serve` is also a foreground command: only an
+/// older launcher's fallback from the user domain has to move.
+pub fn prepare_home(log: &Path) -> io::Result<()> {
+    if !direct() || sentinel() || ssh() {
+        return Ok(());
+    }
+    let (kind, domain_warning) = launch_domain(None);
+    if kind == Domain::Gui {
+        return Ok(());
+    }
+    let result = relaunch(&["home", "serve"], log, kind, domain_warning);
+    result.or_else(|error| launch_failed(kind, log, error, stderr_is(log)))
+}
+
+/// Whether our immediate launcher already tried launchd. An older binary may ignore the
+/// marker and pass it on during a later update; that must not skip the escape.
+fn direct() -> bool {
     let direct = std::env::var(DIRECT).ok().and_then(|pid| pid.parse::<u32>().ok()) == Some(super::parent_pid());
-    // Scope the bypass to its immediate launcher: an older binary may ignore
-    // it and pass it on during a later update. That must not skip the escape.
     unsafe {
         std::env::remove_var(DIRECT);
     }
-    if direct || std::env::args_os().nth(1).as_deref() == Some(OsStr::new(SENTINEL)) || ssh() {
-        return;
-    }
-    let result = (|| {
-        let paths = crate::paths::Paths::from_env().map_err(|e| io::Error::other(e.message))?;
-        paths.create_dirs()?;
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("serve");
-        launch(&cmd, &paths.state.join("core.log"), false)
-    })();
-    match result {
-        Ok(()) => std::process::exit(0),
-        Err(error) => {
-            if let Ok(paths) = crate::paths::Paths::from_env() {
-                fallback(&paths.state.join("core.log"), &error);
-            } else {
-                eprintln!("hc: cannot move core startup to launchd: {error}");
-            }
-        }
-    }
+    direct
+}
+
+/// Returns only if launchd did not take over.
+fn relaunch(args: &[&str], log: &Path, kind: Domain, domain_warning: Option<String>) -> io::Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(args);
+    launch(&cmd, log, false, kind, domain_warning)?;
+    std::process::exit(0)
 }
 
 fn ssh() -> bool {
@@ -224,37 +259,64 @@ fn ssh() -> bool {
 
 /// Cores and Homes use this path. Holders and programs inherit the core's coalition.
 /// SSH is already outside the app, and must retain its existing lifetime.
-pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> bool {
+/// `Ok(false)` leaves a direct start to the caller; an error forbids it.
+pub fn spawn(cmd: &mut Command, log: &Path, clean: bool) -> io::Result<bool> {
     if ssh() {
-        return false;
+        return Ok(false);
     }
-    match launch(cmd, log, clean) {
-        Ok(()) => true,
-        Err(error) => {
-            fallback(log, &error);
-            // Do not retry in a directly spawned fixed binary after a failure.
-            cmd.env(DIRECT, std::process::id().to_string());
-            false
-        }
+    let (kind, domain_warning) = launch_domain(Some(cmd));
+    if let Err(error) = launch(cmd, log, clean, kind, domain_warning) {
+        launch_failed(kind, log, error, false)?;
+        // Do not retry in a directly spawned fixed binary after a failure.
+        cmd.env(DIRECT, std::process::id().to_string());
+        return Ok(false);
     }
+    Ok(true)
 }
 
-fn fallback(log: &Path, error: &io::Error) {
-    let reason = format!("hc: launchd startup failed; starting directly (may end with the launching app): {error}");
-    eprintln!("{reason}");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-        let _ = writeln!(file, "{reason}");
-    }
-}
-
-fn launch(cmd: &Command, log: &Path, clean: bool) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let inherited = Inherited::capture(cmd, clean)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
-    let (kind, domain_warning) = match Domain::for_command(cmd) {
+fn launch_domain(cmd: Option<&Command>) -> (Domain, Option<String>) {
+    match Domain::for_command(cmd) {
         Ok(kind) => (kind, None),
         Err(error) => (Domain::Gui, Some(format!("hc: {}; using gui launchd domain", error.message))),
+    }
+}
+
+/// Only a gui launch may fall back: a direct start runs in the caller's session,
+/// which is what choosing the user domain rules out. `logged`: the refusal
+/// reaches `log` anyway, as the stderr of a `serve` that exits with it.
+fn launch_failed(kind: Domain, log: &Path, error: io::Error, logged: bool) -> io::Result<()> {
+    let append = |reason: &str| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(file, "{reason}");
+        }
     };
+    if kind == Domain::Gui {
+        let reason = format!("hc: launchd startup failed; starting directly (may end with the launching app): {error}");
+        eprintln!("{reason}");
+        append(&reason);
+        return Ok(());
+    }
+    let domain = kind.target(unsafe { libc::getuid() });
+    let refusal =
+        io::Error::new(error.kind(), format!("launchd startup failed for {domain}; refusing direct start: {error}"));
+    if !logged {
+        append(&format!("hc: {refusal}"));
+    }
+    Err(refusal)
+}
+
+/// An older launcher starts its detached core or Home this way.
+fn stderr_is(log: &Path) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let stderr = io::stderr().as_fd().try_clone_to_owned().and_then(|fd| std::fs::File::from(fd).metadata());
+    matches!((stderr, std::fs::metadata(log)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn launch(cmd: &Command, log: &Path, clean: bool, kind: Domain, domain_warning: Option<String>) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let inherited = Inherited::capture(cmd, clean, kind)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
     let domain = kind.target(unsafe { libc::getuid() });
     remove_stale(&domain, now);
     remove_stale_dirs(Path::new("/tmp"), now);
@@ -363,6 +425,10 @@ fn receive(socket: &Path) -> io::Result<()> {
     ready.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let inherited: Inherited = serde_json::from_reader(&mut ready)?;
     inherited.restore()?;
+    // An older launcher passes its login's agent on.
+    if background_job() {
+        unsafe { std::env::remove_var("SSH_AUTH_SOCK") };
+    }
     ready.write_all(&[1])
 }
 
@@ -613,11 +679,11 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let mut cmd = Command::new("hc");
         cmd.env(DOMAIN, "user");
-        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("user/{uid}"));
+        assert_eq!(Domain::for_command(Some(&cmd)).unwrap().target(uid), format!("user/{uid}"));
         cmd.env(DOMAIN, "gui");
-        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("gui/{uid}"));
+        assert_eq!(Domain::for_command(Some(&cmd)).unwrap().target(uid), format!("gui/{uid}"));
         cmd.env(DOMAIN, "nonsense");
-        assert_eq!(Domain::for_command(&cmd).unwrap().target(uid), format!("gui/{uid}"));
+        assert_eq!(Domain::for_command(Some(&cmd)).unwrap().target(uid), format!("gui/{uid}"));
         assert_eq!(Domain::parse(Some(OsStr::new("user"))), Domain::User);
         assert_eq!(Domain::parse(Some(OsStr::new("gui"))), Domain::Gui);
         assert_eq!(Domain::parse(None), Domain::Gui);
@@ -698,7 +764,7 @@ mod tests {
             .env(DIRECT, "1")
             .env(DOMAIN, "user")
             .env("XPC_FLAGS", "0x2");
-        let captured = Inherited::capture(&cmd, false).unwrap();
+        let captured = Inherited::capture(&cmd, false, Domain::User).unwrap();
         let received: Inherited = serde_json::from_slice(&serde_json::to_vec(&captured).unwrap()).unwrap();
         assert_eq!(received.limits, captured.limits);
         assert!(received.limits.len() > libc::RLIMIT_NOFILE as usize);
@@ -711,33 +777,64 @@ mod tests {
         assert_eq!(env.get(b"XPC_SERVICE_NAME".as_slice()), Some(&b"0".to_vec()));
     }
 
+    fn applied(inherited: Inherited, manager: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
+        let mut env: BTreeMap<OsString, OsString> =
+            manager.iter().map(|&(key, value)| (key.into(), value.into())).collect();
+        let changes = inherited.environment_changes(env.keys().cloned().collect::<Vec<_>>().into_iter());
+        for (key, value) in changes {
+            if let Some(value) = value {
+                env.insert(key, value);
+            } else {
+                env.remove(&key);
+            }
+        }
+        env
+    }
+
     #[test]
     fn an_implicit_launch_overlays_the_launchd_environment() {
         let mut cmd = Command::new("hc");
         cmd.env("EDITOR", "login-editor").env_remove("REMOVE_ME");
-        let inherited = Inherited::capture(&cmd, true).unwrap();
-        let mut manager: BTreeMap<OsString, OsString> = [
-            ("MANAGER_ONLY", "desktop"),
-            ("EDITOR", "desktop-editor"),
-            ("HC_SOCKET", "/wrong.sock"),
-            ("SSH_CONNECTION", "old login"),
-            ("REMOVE_ME", "old value"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.into(), value.into()))
-        .collect();
-        let changes = inherited.environment_changes(manager.keys().cloned().collect::<Vec<_>>().into_iter());
-        for (key, value) in changes {
-            if let Some(value) = value {
-                manager.insert(key, value);
-            } else {
-                manager.remove(&key);
-            }
-        }
+        let inherited = Inherited::capture(&cmd, true, Domain::Gui).unwrap();
+        let manager = applied(
+            inherited,
+            &[
+                ("MANAGER_ONLY", "desktop"),
+                ("EDITOR", "desktop-editor"),
+                ("HC_SOCKET", "/wrong.sock"),
+                ("SSH_CONNECTION", "old login"),
+                ("REMOVE_ME", "old value"),
+            ],
+        );
         assert_eq!(manager.get(OsStr::new("MANAGER_ONLY")).unwrap(), "desktop");
         assert_eq!(manager.get(OsStr::new("EDITOR")).unwrap(), "login-editor");
         for key in ["HC_SOCKET", "SSH_CONNECTION", "REMOVE_ME"] {
             assert!(!manager.contains_key(OsStr::new(key)), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_a_gui_core_receives_an_ssh_agent() {
+        let agent = OsStr::from_bytes(b"/caller-agent\xff");
+        for (clean, given) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut cmd = Command::new("hc");
+            cmd.env("EDITOR", "kept");
+            if given {
+                cmd.env("SSH_AUTH_SOCK", agent);
+            }
+            let env = |kind| {
+                let inherited = Inherited::capture(&cmd, clean, kind).unwrap();
+                applied(inherited, &[("SSH_AUTH_SOCK", "/manager-agent"), ("MANAGER_ONLY", "x")])
+            };
+            let mut gui = env(Domain::Gui);
+            let expected = match (given, clean) {
+                (true, _) => Some(agent.to_owned()),
+                (false, true) => Some("/manager-agent".into()),
+                (false, false) => std::env::var_os("SSH_AUTH_SOCK"),
+            };
+            assert_eq!(gui.remove(OsStr::new("SSH_AUTH_SOCK")), expected, "clean {clean}, given {given}");
+            assert_eq!(gui.get(OsStr::new("EDITOR")).unwrap(), "kept");
+            assert_eq!(env(Domain::User), gui, "only the agent differs: clean {clean}, given {given}");
         }
     }
 
@@ -804,7 +901,7 @@ mod tests {
         let log = scratch.dir.join("core.log");
         let mut cmd = Command::new(old);
         cmd.arg("serve");
-        let error = launch(&cmd, &log, false).unwrap_err();
+        let error = launch(&cmd, &log, false, Domain::Gui, None).unwrap_err();
         if error.to_string().contains("launchctl bootstrap") {
             eprintln!("skipping: bootstrap denied: {error}");
             return;
@@ -818,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn unrepresentable_paths_require_direct_spawn() {
+    fn unrepresentable_paths_cannot_become_a_job() {
         for value in [OsStr::from_bytes(b"bad\xff"), OsStr::new("line\rbreak"), OsStr::new("\x1b[0m")] {
             assert!(xml(value).is_err());
         }
