@@ -256,9 +256,22 @@ pub fn daemon_startup() -> bool {
 }
 
 /// A parsed serve may have come from an older updater's direct spawn.
-pub fn prepare_core() {
+/// An error means this process must not serve.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn prepare_core(paths: &crate::paths::Paths) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
-    macos_launchd::prepare_core();
+    macos_launchd::prepare_core(paths)?;
+    Ok(())
+}
+
+/// A macOS core launchd runs outside the GUI login; it must not keep that login's SSH agent.
+pub(crate) fn background_job() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_launchd::background_job()
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Complete the holder's background-app registration before starting threads or terminals.
@@ -353,13 +366,14 @@ pub fn verify_release_bundle(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// macOS cores leave the app's process coalition; holders inherit the core's.
+/// Whether launchd started it. After an error the caller must not start it directly.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path, clean: bool) -> bool {
+pub fn spawn_core_job(cmd: &mut std::process::Command, log: &std::path::Path, clean: bool) -> std::io::Result<bool> {
     #[cfg(target_os = "macos")]
     if cmd.get_args().eq(["serve"]) || cmd.get_args().eq(["home", "serve"]) {
         return macos_launchd::spawn(cmd, log, clean);
     }
-    false
+    Ok(false)
 }
 
 pub fn update_source(path: &std::path::Path) -> std::path::PathBuf {

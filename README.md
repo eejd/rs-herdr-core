@@ -45,10 +45,12 @@ starts from SSH or launchd.
 
 On macOS, `launchd_domain = "user"` in `~/.config/herdr-core/config.toml` starts
 new cores in the background `user/<uid>` launchd domain, which survives GUI
-logout/login; the default is `gui`. `HC_LAUNCHD_DOMAIN` overrides it. SSH starts
-still stay direct. A `user` core is outside the GUI login: it gets none of that
-login's launchd environment, such as `SSH_AUTH_SOCK`, unless the program starting
-it passes it on.
+logout/login; the default is `gui`. `HC_LAUNCHD_DOMAIN` overrides it. If launchd
+cannot start a `user` core, the command fails instead of starting it in your
+login. SSH starts still stay direct. A `user` core is outside the GUI login: its
+terminals get none of that login's launchd environment and never inherit
+`SSH_AUTH_SOCK`, even after `hc server restart --fresh`. Terminals that were
+already running keep what they had.
 
 See [security](docs/security.md) for the trust and signing details.
 

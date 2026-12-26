@@ -257,7 +257,7 @@ pub(crate) fn spawn_service(mut cmd: Command, log: &std::path::Path, clean: bool
     if let Some(started) = platform::systemd::spawn(&cmd, log, clean) {
         return started;
     }
-    if platform::spawn_core_job(&mut cmd, log, clean) {
+    if platform::spawn_core_job(&mut cmd, log, clean)? {
         return Ok(());
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
