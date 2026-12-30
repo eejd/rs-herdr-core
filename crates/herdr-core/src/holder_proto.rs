@@ -46,6 +46,9 @@ pub struct Spawn {
     pub cwd: String,
     pub cols: u16,
     pub rows: u16,
+    /// Where to start the same program instead, only if `cwd` does not exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_home: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +110,9 @@ pub struct HeldTerminal {
     /// Raw stream position up to which the handover snapshot covers output.
     #[serde(default)]
     pub saved_offset: u64,
+    /// As in [`Spawned`], for a core that never saw that frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_cwd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +124,9 @@ pub struct Foreground {
 #[derive(Serialize, Deserialize)]
 pub struct Spawned {
     pub pid: u32,
+    /// Where it started, if not in the folder asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_cwd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -711,6 +711,30 @@ fn a_shell_or_a_shell_line_there_uses_that_machines_own_shell() {
 }
 
 #[test]
+fn missing_folder_there_opens_a_shell_in_that_machines_home() {
+    let mut rohan = Session::new();
+    let shell = executable(&rohan, "#!/bin/sh\npwd -P\nexec sleep 100\n");
+    rohan.env.push(("SHELL".into(), shell));
+    rohan.json(&["server", "start"]);
+    let mut s = Session::new();
+    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
+    s.json(&["machine", "add", "rohan"]);
+    let mut conn = s.connect();
+
+    let gone = rohan.root.join("gone").display().to_string();
+    let r = conn.call(1, "terminal.run", json!({"on": "rohan", "cwd": &gone}))["result"].clone();
+    assert_eq!(r["cwd"], rohan.root.display().to_string().as_str(), "{r}");
+    let t = r["address"].as_str().unwrap().to_string();
+    let home = std::fs::canonicalize(&rohan.root).unwrap().display().to_string();
+    wait_until("its shell at home", || text(&s, &t).lines().any(|line| line.trim_end() == home));
+    assert!(text(&s, &t).contains(&format!("[hc] Working folder {gone:?} does not exist.")), "{}", text(&s, &t));
+
+    let failed = conn.call(2, "terminal.run", json!({"on": "rohan", "cwd": &gone, "argv": ["true"]}));
+    assert_eq!(failed["error"]["data"]["kind"], "spawn_failed", "{failed}");
+    assert_eq!(rohan.json(&["ls", "--all"])["terminals"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn attaching_to_a_terminal_on_another_machine() {
     let (rohan, s) = with_rohan();
     let t = run(&s, &["--on", "rohan", "sh", "-c", "echo ready; read l; echo got-$l; read l"]);

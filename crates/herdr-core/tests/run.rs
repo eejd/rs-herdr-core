@@ -197,3 +197,140 @@ fn a_program_that_says_it_stopped_working_returns_and_a_slow_one_keeps_running()
         "{full}"
     );
 }
+
+fn start_core(s: &Session) {
+    s.json(&["server", "status"]);
+}
+
+/// The folder a shell asked for and lost, and the parameters to run there.
+fn gone(s: &Session) -> (String, serde_json::Value) {
+    let gone = s.root.join("gone").display().to_string();
+    let params = serde_json::json!({ "cwd": &gone });
+    (gone, params)
+}
+
+#[test]
+fn missing_folder_opens_a_plain_shell_in_home_and_says_so() {
+    let s = Session::new();
+    start_core(&s);
+    let home = s.root.display().to_string();
+    let (gone, params) = gone(&s);
+    let reply = s.connect().call(1, "terminal.run", params);
+    let t = reply["result"]["address"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string();
+    assert_eq!(reply["result"]["state"], "live", "{reply}");
+    assert_eq!(reply["result"]["cwd"], home.as_str(), "{reply}");
+    assert_eq!(get(&s, &t)["cwd"], home.as_str());
+    let notice = format!("[hc] Working folder {gone:?} does not exist. Opened in home {home:?};");
+    wait_until("the notice", || text(&s, &t).contains(&notice));
+    assert_eq!(text(&s, &t).matches("[hc] Working folder").count(), 1);
+
+    s.json(&["send", &t, r#"printf 'actual-directory:%s; logical-directory:%s\n' "$(pwd -P)" "$PWD""#]);
+    let real = std::fs::canonicalize(&s.root).unwrap().display().to_string();
+    wait_until("the shell's folder", || {
+        let out = text(&s, &t);
+        [&home, &real].iter().any(|pwd| out.contains(&format!("actual-directory:{real}; logical-directory:{pwd}")))
+    });
+
+    s.json(&["server", "restart"]);
+    assert_eq!(get(&s, &t)["cwd"], home.as_str());
+    let after = text(&s, &t);
+    assert_eq!(after.matches("[hc] Working folder").count(), 1, "{after}");
+}
+
+#[test]
+fn missing_folder_handling_leaves_other_shell_starts_alone() {
+    use serde_json::json;
+    let s = Session::new();
+    // The core's folder is where a shell goes when none is asked for.
+    let core_folder = s.root.join("core-folder");
+    std::fs::create_dir(&core_folder).unwrap();
+    assert!(s.cmd().current_dir(&core_folder).args(["server", "status"]).output().unwrap().status.success());
+    let there = s.root.join("there");
+    std::fs::create_dir(&there).unwrap();
+    let there = there.display().to_string();
+    let mut conn = s.connect();
+    let usual = conn.call(1, "terminal.run", json!({"argv": ["true"]}))["result"]["cwd"].clone();
+    for (params, cwd) in [(json!({"cwd": &there}), json!(there)), (json!({}), usual)] {
+        let reply = conn.call(2, "terminal.run", params);
+        assert_eq!(reply["result"]["cwd"], cwd, "{reply}");
+        let t = reply["result"]["address"].as_str().unwrap().to_string();
+        s.json(&["send", &t, "echo shell-$((6 * 7))"]);
+        wait_until("the shell", || text(&s, &t).contains("shell-42"));
+        assert!(!text(&s, &t).contains("[hc]"), "{}", text(&s, &t));
+    }
+}
+
+#[test]
+fn missing_folder_never_runs_a_command_elsewhere() {
+    use serde_json::json;
+    let s = Session::new();
+    start_core(&s);
+    let templates = s.root.join("config/herdr-core/templates");
+    std::fs::create_dir_all(&templates).unwrap();
+    let marker = |name: &str| s.root.join(name).display().to_string();
+    std::fs::write(templates.join("probe.md"), format!("---\ncommand: touch {}\n---\n", marker("template-ran")))
+        .unwrap();
+    let (gone, _) = gone(&s);
+    let mut conn = s.connect();
+    for params in [
+        json!({"argv": ["sh", "-c", format!("touch {}", marker("argv-ran"))], "cwd": &gone}),
+        json!({"argv": ["/bin/sh"], "cwd": &gone}),
+        json!({"line": format!("touch {}", marker("line-ran")), "cwd": &gone}),
+        json!({"argv": ["probe"], "cwd": &gone}),
+    ] {
+        let reply = conn.call(1, "terminal.run", params);
+        assert_eq!(reply["error"]["data"]["kind"], "spawn_failed", "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("working folder does not exist"), "{reply}");
+        assert_eq!(message.matches(&format!("in folder {gone:?}")).count(), 1, "{reply}");
+    }
+    assert_eq!(s.json(&["ls", "--all"])["terminals"], json!([]));
+    for name in ["argv-ran", "line-ran", "template-ran"] {
+        assert!(!s.root.join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn missing_folder_is_told_apart_from_other_spawn_failures() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let s = Session::new();
+    start_core(&s);
+    let (gone, params) = gone(&s);
+    let mut conn = s.connect();
+    let mut failure = |params: serde_json::Value| {
+        let reply = conn.call(1, "terminal.run", params);
+        assert_eq!(reply["error"]["data"]["kind"], "spawn_failed", "{reply}");
+        reply["error"]["message"].as_str().unwrap().to_string()
+    };
+
+    let program = failure(json!({"argv": ["/no/such/program"], "cwd": &s.root}));
+    assert!(program.contains("cannot start \"/no/such/program\""), "{program}");
+    assert!(!program.contains("working folder"), "{program}");
+
+    let file = s.root.join("a-file");
+    std::fs::write(&file, "").unwrap();
+    let not_a_folder = failure(json!({"cwd": &file}));
+    assert!(not_a_folder.contains("cannot start") && !not_a_folder.contains("working folder"), "{not_a_folder}");
+
+    // Root enters any folder.
+    if unsafe { libc::geteuid() } != 0 {
+        let locked = s.root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = failure(json!({"cwd": &locked}));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(denied.contains("Permission denied") && !denied.contains("working folder"), "{denied}");
+    }
+
+    std::fs::create_dir_all(s.root.join("config/herdr-core")).unwrap();
+    std::fs::write(s.root.join("config/herdr-core/config.toml"), "shell = [\"/no/such/shell\"]\n").unwrap();
+    let here = failure(json!({"cwd": &s.root}));
+    assert!(here.contains("cannot start \"/no/such/shell\"") && !here.contains("working folder"), "{here}");
+    let both = failure(params);
+    let home = s.root.display().to_string();
+    assert!(both.contains(&format!("cannot start \"/no/such/shell\" in home {home:?}")), "{both}");
+    assert!(both.contains(&format!("in folder {gone:?}")), "{both}");
+
+    assert_eq!(s.json(&["ls", "--all"])["terminals"], json!([]));
+}

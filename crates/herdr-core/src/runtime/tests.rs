@@ -211,6 +211,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
                 exit: None,
                 raw_offset: 0,
                 saved_offset: 0,
+                fallback_cwd: None,
             }],
         };
         successor.adopt(&mut st, &welcome, HashMap::new());
@@ -550,7 +551,16 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32, 
         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
         id
     };
-    let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
+    let held = proto::HeldTerminal {
+        id,
+        pid: 0,
+        cols: 80,
+        rows: 24,
+        exit: None,
+        raw_offset: 0,
+        saved_offset: 0,
+        fallback_cwd: None,
+    };
     let welcome = proto::Welcome {
         version: proto::VERSION,
         instance: "fake".into(),
@@ -764,6 +774,7 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
             exit: None,
             raw_offset: 0,
             saved_offset: 0,
+            fallback_cwd: None,
         }],
     };
     {
@@ -898,6 +909,48 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     // Close the fake link channel and verify restoration happened while stitching was still active.
     core.lock().holders.clear();
     assert!(tui.join().unwrap(), "viewport restoration must complete before stitching releases");
+    drop(core);
+    remove_root(&root);
+}
+
+#[test]
+fn missing_folder_adoption_recovers_effective_cwd() {
+    let (core, root) = test_core();
+    let (writer, _frames) = mpsc::channel();
+    let (bye, _) = mpsc::channel();
+    let notice = b"[hc] Working folder \"/gone\" does not exist.\r\n";
+    {
+        let mut st = core.lock();
+        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], cwd: "/gone".into(), ..Default::default() };
+        let id = st.reg.create(new, now_ms()).unwrap();
+        let rec = st.reg.terminals.get_mut(&id).unwrap();
+        rec.holder = Some("fake".into());
+        rec.last_cwd = Some("/known".into());
+        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
+        let welcome = proto::Welcome {
+            version: proto::VERSION,
+            instance: "fake".into(),
+            pid: 0,
+            build: crate::client::build_id(),
+            login_session: None,
+            draining: false,
+            previous: "crash".into(),
+            terminals: vec![proto::HeldTerminal {
+                id,
+                pid: 1,
+                cols: 80,
+                rows: 24,
+                exit: None,
+                raw_offset: 0,
+                saved_offset: 0,
+                fallback_cwd: Some("/home/me".into()),
+            }],
+        };
+        core.adopt(&mut st, &welcome, HashMap::from([(id, notice.to_vec())]));
+        let rec = &st.reg.terminals[&id];
+        assert_eq!((rec.cwd.as_str(), rec.last_cwd.as_deref()), ("/home/me", Some("/known")));
+        assert!(st.screens[&id].plain_text().contains("[hc] Working folder \"/gone\" does not exist."));
+    }
     drop(core);
     remove_root(&root);
 }
