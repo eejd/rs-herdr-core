@@ -212,7 +212,11 @@ impl Core {
             {
                 st.gates.insert(id, crate::input::Gate::restore(saved));
             }
-            st.reg.terminals.get_mut(&id).expect("ours").holder = Some(instance.to_string());
+            let rec = st.reg.terminals.get_mut(&id).expect("ours");
+            rec.holder = Some(instance.to_string());
+            if let Some(cwd) = &h.fallback_cwd {
+                rec.cwd.clone_from(cwd);
+            }
             let replies = st.reg.replies.remove(&id).unwrap_or_default();
             if handover {
                 let mut held = st.gates.entry(id).or_default().set_busy(false);
@@ -289,7 +293,8 @@ impl Core {
                 self.status_changed(st, id, crate::status::Change { status, root_report, ..Default::default() });
             }
             if spawning {
-                self.spawn_result(st, instance, id, Ok(h.pid));
+                // Its folder was taken from `h` above.
+                self.spawn_result(st, instance, id, Ok(proto::Spawned { pid: h.pid, fallback_cwd: None }));
             }
             match h.exit {
                 Some(exit) => exited.push((id, exit)),
@@ -436,7 +441,7 @@ impl Core {
                 proto::OUTPUT => self.output(&mut st, id, &payload),
                 proto::SPAWNED | proto::SPAWN_FAILED => {
                     let result = if kind == proto::SPAWNED {
-                        proto::parse::<proto::Spawned>(&payload).map(|s| s.pid).map_err(|e| e.to_string())
+                        proto::parse::<proto::Spawned>(&payload).map_err(|e| e.to_string())
                     } else {
                         Err(proto::parse::<proto::SpawnFailed>(&payload).map_or_else(|e| e.to_string(), |f| f.error))
                     };
@@ -466,13 +471,16 @@ impl Core {
         Ok(false)
     }
 
-    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<u32, String>) {
+    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<proto::Spawned, String>) {
         // Recorded here, on the thread that also handles exits, so `created`
         // always comes before `finished`.
         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
         let result = match (result, st.reg.terminals.get_mut(&id)) {
-            (Ok(pid), Some(t)) if t.is_live() => {
+            (Ok(proto::Spawned { pid, fallback_cwd }), Some(t)) if t.is_live() => {
                 let restarted = t.reason.is_some();
+                if let Some(cwd) = fallback_cwd {
+                    t.cwd = cwd;
+                }
                 t.pid = Some(pid);
                 if let Some(resume) = &mut t.resume {
                     resume.set_root(pid);
