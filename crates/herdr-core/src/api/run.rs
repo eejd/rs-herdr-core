@@ -9,6 +9,9 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
         None => None,
     };
     let first = template.as_ref().map(|t| crate::templates::first_message(t, &p.argv[1..].join(" ")));
+    // Only a shell nobody chose may open elsewhere; a command never runs in another folder.
+    let allow_home_fallback =
+        p.argv.is_empty() && p.line.is_none() && p.cwd.as_deref().is_some_and(|cwd| !cwd.is_empty());
     match (&template, p.line.take(), p.argv.is_empty()) {
         // A shell line (VAR=value prefixes, quotes, ~); sh replaces itself with a single command.
         (Some(t), None, _) => p.argv = vec!["sh".into(), "-c".into(), t.command.clone()],
@@ -27,7 +30,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
             p.env.insert(pager.into(), "cat".into());
         }
     }
-    let started = start(core, p, template).await?;
+    let started = start(core, p, template, allow_home_fallback).await?;
     let id = started.id();
     let first_message = match first.filter(|text| !text.is_empty()) {
         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
@@ -92,6 +95,7 @@ pub(super) async fn start(
     core: &Arc<Core>,
     p: RunParams,
     template: Option<crate::templates::Template>,
+    allow_home_fallback: bool,
 ) -> Result<Terminal, RpcError> {
     not_stopping(&core.lock())?;
     core.ensure_holder().await.map_err(|e| {
@@ -112,6 +116,11 @@ pub(super) async fn start(
     let cwd = crate::exec::folder(p.cwd.as_deref(), from_afar);
     let env = child_env(crate::platform::program_env().await, p.env.clone());
     let identity = terminal_identity(&env);
+    let fallback_home = allow_home_fallback
+        .then(std::env::home_dir)
+        .flatten()
+        .filter(|home| home.is_absolute())
+        .and_then(|home| home.into_os_string().into_string().ok());
     // Set once, at start: an explicit parent, else the calling terminal.
     let parent = match (&p.parent, &p.caller) {
         (Some(parent), _) => Some(crate::terminals::address(resolve(core, parent)?)),
@@ -169,7 +178,7 @@ pub(super) async fn start(
         terminal.holder = Some(instance);
         let (tx, rx) = tokio::sync::oneshot::channel();
         st.pending.insert(id, tx);
-        let spawn = proto::Spawn { argv: p.argv, env, cwd, cols, rows };
+        let spawn = proto::Spawn { argv: p.argv, env, cwd: cwd.clone(), cols, rows, fallback_home };
         // Queue the snapshot before spawning; the next start kills any unrecorded spawn.
         core.save(&st);
         st.link(id).expect("assigned holder").send(&proto::json_frame(proto::SPAWN, id, &spawn));
@@ -197,7 +206,7 @@ pub(super) async fn start(
                 core.remove(&mut st, id);
             }
             let error = match other {
-                Ok(Ok(Err(e))) => e,
+                Ok(Ok(Err(e))) => format!("{e} in folder {cwd:?}"),
                 _ => "the holder did not answer".into(),
             };
             Err(RpcError::new("spawn_failed", error, "check the program name and cwd"))

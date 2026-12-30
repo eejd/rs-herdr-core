@@ -32,6 +32,8 @@ struct Term {
     /// Since when its output could drain; None while its reader waits for a
     /// core that fell behind. An exit waits for its output from then on.
     drains_since: Option<Instant>,
+    /// Where it started, if not in the folder asked for.
+    fallback_cwd: Option<String>,
 }
 
 /// The connected core. Frames go out through its own writer thread: a core
@@ -86,6 +88,44 @@ struct Holder {
     socket: std::path::PathBuf,
     /// A newer build took over: exit once the last terminal is gone.
     draining: std::sync::atomic::AtomicBool,
+}
+
+fn cannot_start(argv: &[String], e: io::Error) -> String {
+    format!("cannot start {:?}: {e}", argv.first().map_or("", |s| s.as_str()))
+}
+
+/// Whether a spawn failed because its folder is not there, and not for a
+/// missing program, a folder that may not be entered or anything else.
+fn folder_is_missing(e: &io::Error, cwd: &str) -> bool {
+    let not_found = e.kind() == io::ErrorKind::NotFound;
+    #[cfg(windows)]
+    let not_found = not_found || e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_DIRECTORY as i32);
+    not_found && std::fs::metadata(cwd).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Starts the program in its folder or, only if that folder does not exist and
+/// `fallback_home` allows it, once more there (`PWD` in `spec` follows). The
+/// home used comes back with the program.
+fn spawn_in_folder(spec: &mut proto::Spawn) -> Result<(Pty, Process, Option<String>), String> {
+    let start = |spec: &proto::Spawn, cwd: &str| platform::spawn_pty(&spec.argv, &spec.env, cwd, spec.cols, spec.rows);
+    let e = match start(spec, &spec.cwd) {
+        Ok((pty, child)) => return Ok((pty, child, None)),
+        Err(e) => e,
+    };
+    if !folder_is_missing(&e, &spec.cwd) {
+        return Err(cannot_start(&spec.argv, e));
+    }
+    let Some(home) = spec.fallback_home.take().filter(|home| *home != spec.cwd) else {
+        return Err("working folder does not exist".into());
+    };
+    spec.env.insert("PWD".into(), home.clone());
+    match start(spec, &home) {
+        Ok((pty, child)) => Ok((pty, child, Some(home))),
+        Err(e) => {
+            let program = spec.argv.first().map_or("", |s| s.as_str());
+            Err(format!("working folder does not exist; cannot start {program:?} in home {home:?}: {e}"))
+        }
+    }
 }
 
 /// Runs a holder on `socket` (each holder has its own; the core picks the path).
@@ -225,6 +265,7 @@ impl Holder {
                             exit: t.exit,
                             raw_offset: t.raw_offset + tail_start(t) as u64,
                             saved_offset: t.saved_offset,
+                            fallback_cwd: t.fallback_cwd.clone(),
                         }
                     })
                     .collect(),
@@ -332,10 +373,11 @@ impl Holder {
         Ok(())
     }
 
-    fn spawn(self: &Arc<Self>, id: u32, spec: proto::Spawn) {
+    fn spawn(self: &Arc<Self>, id: u32, mut spec: proto::Spawn) {
         let mut st = self.lock();
         if let Some(t) = st.terms.get(&id) {
-            let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
+            let spawned = proto::Spawned { pid: t.pid, fallback_cwd: t.fallback_cwd.clone() };
+            let frame = proto::json_frame(proto::SPAWNED, id, &spawned);
             return self.to_core(&mut st, &frame);
         }
         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
@@ -346,15 +388,19 @@ impl Holder {
             );
             return self.to_core(&mut st, &frame);
         }
-        let started = platform::spawn_pty(&spec.argv, &spec.env, &spec.cwd, spec.cols, spec.rows)
-            .and_then(|(pty, child)| Ok((pty.reader()?, pty.writer()?, pty, child)));
-        let frame = match started {
-            Err(e) => {
-                let error = format!("cannot start {:?}: {e}", spec.argv.first().map_or("", |s| s.as_str()));
-                let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
-                proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error })
+        let started = spawn_in_folder(&mut spec).and_then(|(pty, child, fallback_cwd)| {
+            match pty.reader().and_then(|reader| Ok((reader, pty.writer()?))) {
+                Ok((reader, writer)) => Ok((reader, writer, pty, child, fallback_cwd)),
+                Err(e) => Err(cannot_start(&spec.argv, e)),
             }
-            Ok((reader, mut writer, pty, child)) => {
+        });
+        match started {
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "holder: {}: {error}", crate::terminals::address(id));
+                let frame = proto::json_frame(proto::SPAWN_FAILED, id, &proto::SpawnFailed { error });
+                self.to_core(&mut st, &frame);
+            }
+            Ok((reader, mut writer, pty, child, fallback_cwd)) => {
                 let pid = child.id();
                 let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
@@ -364,6 +410,15 @@ impl Holder {
                         }
                     }
                 });
+                // The first output of the terminal, so it replays like the rest.
+                let notice = fallback_cwd.as_ref().map(|home| {
+                    format!(
+                        "[hc] Working folder {:?} does not exist. Opened in home {home:?}; \
+                         the saved folder was not changed.\r\n",
+                        spec.cwd
+                    )
+                    .into_bytes()
+                });
                 st.terms.insert(
                     id,
                     Term {
@@ -372,21 +427,25 @@ impl Holder {
                         pty: Arc::new(pty),
                         cols: spec.cols,
                         rows: spec.rows,
-                        tail: VecDeque::new(),
+                        tail: notice.iter().flatten().copied().collect(),
                         raw_offset: 0,
                         saved_offset: 0,
                         exit: None,
                         reader_done: false,
                         drains_since: Some(Instant::now()),
+                        fallback_cwd: fallback_cwd.clone(),
                     },
                 );
                 let (holder, waiter) = (self.clone(), self.clone());
                 std::thread::spawn(move || holder.pump(id, reader));
                 std::thread::spawn(move || waiter.reap(id, child));
-                proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
+                // Both queued before the lock is released to the pump or the reaper.
+                self.to_core(&mut st, &proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid, fallback_cwd }));
+                if let Some(notice) = notice {
+                    self.to_core(&mut st, &proto::frame(proto::OUTPUT, id, &notice));
+                }
             }
-        };
-        self.to_core(&mut st, &frame);
+        }
     }
 
     /// Always reads, core or not, so programs never stall on a full PTY.

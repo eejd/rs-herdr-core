@@ -131,7 +131,7 @@ impl Core {
             t.submit = None;
             t.stop = None;
             t.paste_gap_ms = None;
-            let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
+            let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows, fallback_home: None };
             let identity = t.identity.clone();
             if !restore_screen {
                 let _ = std::fs::remove_file(self.snapshot_path(id));
