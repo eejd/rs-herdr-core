@@ -412,12 +412,18 @@ impl Holder {
                 });
                 // The first output of the terminal, so it replays like the rest.
                 let notice = fallback_cwd.as_ref().map(|home| {
-                    format!(
+                    let mut notice = format!(
                         "[hc] Working folder {:?} does not exist. Opened in home {home:?}; \
                          the saved folder was not changed.\r\n",
                         spec.cwd
                     )
-                    .into_bytes()
+                    .into_bytes();
+                    // ConPTY paints a new console from the top left: move the notice into history.
+                    if cfg!(windows) {
+                        notice.resize(notice.len() + usize::from(spec.rows), b'\n');
+                        notice.extend_from_slice(b"\x1b[H");
+                    }
+                    notice
                 });
                 st.terms.insert(
                     id,

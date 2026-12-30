@@ -798,6 +798,42 @@ fn raw_send(core: &mut std::os::unix::net::UnixStream, frame: Vec<u8>) {
     std::io::Write::write_all(core, &frame).unwrap();
 }
 
+#[test]
+fn missing_folder_fallback_is_repeated_to_a_core_that_missed_it() {
+    let s = Session::new();
+    let (_holder, socket) = raw_holder(&s, "fallback");
+    let (mut core, _) = raw_hello(&socket);
+    let spawn = proto::Spawn {
+        argv: vec!["sleep".into(), "100".into()],
+        env: [("PATH".to_string(), std::env::var("PATH").unwrap())].into(),
+        cwd: s.root.join("gone").display().to_string(),
+        cols: 200,
+        rows: 24,
+        fallback_home: Some("/".into()),
+    };
+    let spawned = |core: &mut std::os::unix::net::UnixStream| {
+        let (kind, _, payload) = proto::read(core).unwrap().unwrap();
+        assert_eq!(kind, proto::SPAWNED);
+        proto::parse::<proto::Spawned>(&payload).unwrap().fallback_cwd
+    };
+    raw_send(&mut core, proto::json_frame(proto::SPAWN, 1, &spawn));
+    assert_eq!(spawned(&mut core).as_deref(), Some("/"));
+    let (kind, _, notice) = proto::read(&mut core).unwrap().unwrap();
+    assert_eq!(kind, proto::OUTPUT);
+    assert!(notice.starts_with(b"[hc] Working folder "), "{notice:?}");
+
+    // The acknowledgement was lost: asked again, it starts nothing and repeats where it is.
+    raw_send(&mut core, proto::json_frame(proto::SPAWN, 1, &spawn));
+    assert_eq!(spawned(&mut core).as_deref(), Some("/"));
+
+    // The core was: its successor hears it in the welcome and replays the notice once.
+    drop(core);
+    let (mut core, welcome) = raw_hello(&socket);
+    assert_eq!(welcome.terminals[0].fallback_cwd.as_deref(), Some("/"));
+    let (kind, _, tail) = proto::read(&mut core).unwrap().unwrap();
+    assert_eq!((kind, tail), (proto::TAIL, notice));
+}
+
 fn holder_pid(s: &Session) -> i64 {
     status(s)["holder"]["pid"].as_i64().unwrap()
 }

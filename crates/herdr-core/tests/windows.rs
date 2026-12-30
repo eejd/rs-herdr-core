@@ -1051,3 +1051,22 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
 }
+
+#[test]
+fn missing_folder_opens_a_shell_in_home_and_the_notice_survives_conpty() {
+    let s = Session::new();
+    s.json(&["server", "start"]);
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "shell = [\"cmd.exe\", \"/d\", \"/k\"]\n").unwrap();
+    let home = std::env::var("USERPROFILE").unwrap();
+    let gone = s.root.join("gone").display().to_string();
+    let started = s.json(&["run", "--bg", "--cwd", &gone]);
+    assert_eq!(started["cwd"], home.as_str(), "{started}");
+    let t = started["address"].as_str().unwrap();
+    s.shows(t, &format!("{home}>"));
+    s.out(&["send", t, "echo alive-%OS%"]);
+    s.shows(t, "alive-Windows_NT");
+    let text = s.out(&["read", t, "--lines", "200"]).1;
+    assert_eq!(text.matches("[hc] Working folder").count(), 1, "{text:?}");
+}
